@@ -4,6 +4,9 @@
 Checks result-before-Ack, durable dead-letter-before-Term, redaction,
 retry exhaustion, and both result/DLQ publication failures. The service
 may deliver to a provider more than once: this is NOT an exactly-once proof.
+A retryable provider outcome may become accepted on a fresh delivery.
+This remains an idealized ordering contract, not a refinement proof of the
+production terminal-provider failure policy.
 Use explicit exceptions so python -O cannot disable a formal gate.
 """
 from collections import deque
@@ -96,7 +99,10 @@ def successors(s):
     if s.phase == "dead_published":
         return (make("termed"),)
     if s.phase == "nak":
-        return (State(s.outcome, s.attempt + 1, "received"),)
+        # Only a retryable provider outcome can become accepted on redelivery.
+        # A poison envelope is immutable; receipts never cross attempts.
+        outcomes = ("retryable", "accepted") if s.outcome == "retryable" else (s.outcome,)
+        return tuple(State(outcome, s.attempt + 1, "received") for outcome in outcomes)
     raise ModelViolation("unrecognized phase " + s.phase)
 
 
@@ -104,6 +110,10 @@ def check_transition(before, after):
     check_state(before)
     check_state(after)
     require(after.attempt >= before.attempt, "attempt count regressed")
+    if before.outcome != after.outcome:
+        require(before.outcome == "retryable" and before.phase == "nak" and
+                after.outcome == "accepted" and after.phase == "received",
+                "outcome changed outside a fresh retryable delivery")
     if after.phase == "acked":
         require(before.phase == "result_published", "Ack without published result")
     if after.phase == "termed":
@@ -123,6 +133,7 @@ def verify():
     seen = set()
     edges = 0
     reached = set()
+    explored_edges = set()
     while queue:
         state, trace = queue.popleft()
         if state in seen:
@@ -136,11 +147,25 @@ def verify():
         for next_state in next_states:
             check_transition(state, next_state)
             edges += 1
+            explored_edges.add((state, next_state))
             queue.append((next_state, trace + (state,)))
     require(len(seen) >= 20 and edges >= 20, "vacuous bounded exploration")
     require({"acked", "nak", "termed", "publish_failed",
              "dlq_publish_failed", "unresolved"} <= reached,
             "missing adversarial witness")
+    # Require the entire mixed-outcome witness, not merely both outcome labels.
+    recovered = (
+        State("retryable", 1, "received"),
+        State("retryable", 1, "result_published", True),
+        State("retryable", 1, "nak", True),
+        State("accepted", 2, "received"),
+        State("accepted", 2, "result_published", True),
+        State("accepted", 2, "acked", True),
+    )
+    require(all(edge in explored_edges for edge in zip(recovered, recovered[1:])),
+            "missing retryable-to-accepted recovery witness")
+    require((recovered[3], State("accepted", 2, "publish_failed")) in explored_edges,
+            "missing publication-failure branch after recovery")
     return len(seen), edges
 
 
@@ -174,6 +199,10 @@ def mutation_controls():
         (State("accepted", 1, "acked", True), State("accepted", 2, "received")),
         (State("retryable", 1, "received"), State("retryable", 1, "nak")),
         (State("accepted", 1, "result_published", True), State("accepted", 1, "nak", True)),
+        (State("retryable", 1, "received"), State("accepted", 1, "result_published", True)),
+        (State("poison", 1, "nak"), State("accepted", 2, "received")),
+        (State("retryable", 1, "nak", True), State("accepted", 2, "received", True)),
+        (State("accepted", 1, "nak"), State("retryable", 2, "received")),
     )
     for before, after in invalid_edges:
         try:
@@ -182,7 +211,7 @@ def mutation_controls():
             rejected += 1
         else:
             raise ModelViolation("mutated invalid transition was accepted")
-    require(rejected == 18, "missing negative controls")
+    require(rejected == 22, "missing negative controls")
     return rejected
 
 
