@@ -85,3 +85,12 @@ publication success condition; it is not a durable local publication receipt,
 not a proof of broker storage configuration or physical persistence, and does
 not fix the documented dual-publication failure Term policy. No source-message
 settlement is newly authorized by an ambiguous acknowledgment.
+
+### Live dual-publication failure witness
+
+The ignored live NATS test deliberately constrains both output streams to one
+byte, forcing actual publication rejection. It observes the broker's Term
+advisory for the exact input stream sequence, one mock provider call, and zero
+stored output events. This is a characterization of the current known gap,
+not a desired safety property. Replace the witness with a no-premature-Term
+invariant when reviewed durable reconciliation is wired into the handler.

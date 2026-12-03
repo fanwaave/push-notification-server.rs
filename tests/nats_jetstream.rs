@@ -17,6 +17,7 @@ use tokio::time::{sleep, timeout};
 struct ScriptedProvider {
     retry_calls: AtomicUsize,
     dead_calls: AtomicUsize,
+    accepted_calls: AtomicUsize,
 }
 
 impl ScriptedProvider {
@@ -54,7 +55,10 @@ impl PushProvider for ScriptedProvider {
                 self.dead_calls.fetch_add(1, Ordering::SeqCst);
                 Err(Self::transient_failure())
             }
-            _ => Ok(PushOutcome::accepted(job)),
+            _ => {
+                self.accepted_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(PushOutcome::accepted(job))
+            }
         }
     }
 }
@@ -154,6 +158,7 @@ async fn live_jetstream_retries_redelivers_and_dead_letters_without_leaking_targ
     let provider = Arc::new(ScriptedProvider {
         retry_calls: AtomicUsize::new(0),
         dead_calls: AtomicUsize::new(0),
+        accepted_calls: AtomicUsize::new(0),
     });
     let registry = ProviderRegistry::new()
         .with_provider(ProviderSlot::Fcm, provider.clone())
@@ -228,5 +233,87 @@ async fn live_jetstream_retries_redelivers_and_dead_letters_without_leaking_targ
     assert_eq!(poison["payload_sha256"].as_str().map(str::len), Some(64));
     assert!(!poison.to_string().contains("poison-secret"));
 
+    consumer.abort();
+}
+
+// Characterization of the known production durability gap. This is not a
+// desired settlement invariant; a reviewed reconciliation fix must replace
+// this witness with an assertion that termination requires durable evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a live NATS server with JetStream enabled"]
+async fn live_dual_publication_failure_exposes_terminal_receipt_gap() {
+    let mut config = NatsConfig::from_env()
+        .expect("NATS configuration")
+        .expect("NATS_URL must be configured for this ignored test");
+    let suffix = unique_suffix();
+    config.job_stream = format!("FAULT_JOBS_{suffix}").replace('-', "_");
+    config.result_stream = format!("FAULT_RESULTS_{suffix}").replace('-', "_");
+    config.dead_stream = format!("FAULT_DEAD_{suffix}").replace('-', "_");
+    config.job_subject = format!("fault.jobs.{suffix}");
+    config.result_subject = format!("fault.results.{suffix}");
+    config.dead_subject = format!("fault.dead.{suffix}");
+    config.consumer = format!("fault-consumer-{suffix}");
+    config.ack_wait = Duration::from_secs(5);
+    config.max_deliver = 3;
+    config.max_concurrency = 1;
+
+    let provider = Arc::new(ScriptedProvider {
+        retry_calls: AtomicUsize::new(0),
+        dead_calls: AtomicUsize::new(0),
+        accepted_calls: AtomicUsize::new(0),
+    });
+    let registry = ProviderRegistry::new()
+        .with_provider(ProviderSlot::Fcm, provider.clone())
+        .expect("scripted provider");
+    let client = async_nats::connect(config.url.clone()).await.unwrap();
+    let context = jetstream::new(client.clone());
+
+    // Force real broker rejection rather than a mocked publish error.
+    // Both streams exist, but neither can accept the emitted JSON event.
+    for (name, subject) in [
+        (&config.result_stream, &config.result_subject),
+        (&config.dead_stream, &config.dead_subject),
+    ] {
+        context
+            .create_stream(jetstream::stream::Config {
+                name: name.clone(),
+                subjects: vec![subject.clone()],
+                max_message_size: 1,
+                ..Default::default()
+            })
+            .await
+            .expect("create publication-failure stream");
+    }
+    let mut term = client
+        .subscribe(format!(
+            "$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED.{}.{}",
+            config.job_stream, config.consumer
+        ))
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+
+    let consumer_config = config.clone();
+    let consumer = tokio::spawn(async move { run_nats_consumer(consumer_config, registry).await });
+    let envelope = PushJobEnvelopeV1::new(fcm_job("job-terminal", "synthetic-fault-token"));
+    wait_for_stream(&context, &config.job_stream).await;
+    let ack = context
+        .publish(
+            config.job_subject.clone(),
+            serde_json::to_vec(&envelope).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let advisory = next_json(&mut term).await;
+    assert_eq!(advisory["stream_seq"].as_u64(), Some(ack.sequence));
+    assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
+
+    for name in [&config.result_stream, &config.dead_stream] {
+        let mut stream = context.get_stream(name).await.unwrap();
+        assert_eq!(stream.info().await.unwrap().state.messages, 0);
+    }
+    eprintln!("KNOWN_DURABILITY_GAP: broker Term without result or DLQ record");
     consumer.abort();
 }
