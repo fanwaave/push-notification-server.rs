@@ -45,7 +45,9 @@ Provider credentials never appear in the envelope.
 6. Durably publish a redacted `push.result.v1` event.
 7. Ack, delayed-Nak, or dead-letter/Term the job.
 
-A result must be durably published before the job is acknowledged. If result publishing fails, the consumer NAKs the job for another attempt.
+A result must be durably published before an ordinary Ack. If result publishing fails for a retryable outcome with budget remaining, the consumer NAKs the job. Terminal provider outcomes and exhausted retries instead enter the dead-letter reconciliation path to avoid repeating irreversible provider effects.
+
+**Known durability gap:** in the result-publication-failure path, the current handler attempts dead-letter publication, logs a failure if that also fails, and sends Term anyway. This can settle the source job without either durable receipt; the abstract Wave 6 model's DLQ-before-Term property therefore does not refine the full current handler. Fixing this requires an independently reviewed durable reconciliation/idempotency design and a live fault-injection test; do not simply replace Term with Nak after an irreversible provider effect.
 
 Long provider calls send `AckKind::Progress` heartbeats at one-third of the ack-wait interval so healthy in-flight work is not redelivered. JetStream's signed delivery counter is normalized once into a nonnegative `u64` before it enters result or dead-letter schemas.
 

@@ -771,6 +771,52 @@ mod tests {
         );
     }
 
+    // Exercise the real production disposition functions, not a copied model.
+    // This is bounded policy equivalence, not a proof of durable publication.
+    #[test]
+    fn exhaustive_disposition_matrix_matches_outcome_and_retry_contract() {
+        let classes = [
+            (OutcomeClass::Accepted, false),
+            (OutcomeClass::InvalidToken, false),
+            (OutcomeClass::InvalidPayload, false),
+            (OutcomeClass::Throttled, true),
+            (OutcomeClass::TransientProviderFailure, true),
+            (OutcomeClass::PermanentProviderFailure, false),
+            (OutcomeClass::InternalFailure, true),
+        ];
+        let delay = Duration::from_secs(15);
+        // Include every positive attempt and ceiling in the bounded domain,
+        // and signed/unsigned extremes separately to catch conversion errors.
+        let limits = [1_i64, 2, 3, 4, 5, 6, 7, 8, i64::MAX];
+        let attempts = [1_u64, 2, 3, 4, 5, 6, 7, 8, i64::MAX as u64, u64::MAX];
+        for (class, retryable) in classes {
+            for limit in limits {
+                for attempt in attempts {
+                    let remaining = attempt < u64::try_from(limit).expect("positive limit");
+                    let expected_success = match (retryable, remaining) {
+                        (false, _) => NatsDisposition::Ack,
+                        (true, true) => NatsDisposition::Nak(delay),
+                        (true, false) => NatsDisposition::DeadLetter,
+                    };
+                    let expected_failure = match (retryable, remaining) {
+                        (true, true) => NatsDisposition::Nak(delay),
+                        _ => NatsDisposition::DeadLetter,
+                    };
+                    assert_eq!(
+                        disposition_for_outcome(class, attempt, limit, delay),
+                        expected_success,
+                        "result published: {class:?}, attempt={attempt}, limit={limit}"
+                    );
+                    assert_eq!(
+                        disposition_for_result_publish_failure(class, attempt, limit, delay),
+                        expected_failure,
+                        "result failed: {class:?}, attempt={attempt}, limit={limit}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn processing_and_result_events_never_echo_target_capabilities() {
         let registry = ProviderRegistry::new()
