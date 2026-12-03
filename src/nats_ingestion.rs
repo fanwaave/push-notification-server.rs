@@ -260,6 +260,8 @@ async fn handle_message(
     registry: &ProviderRegistry,
     message: jetstream::Message,
 ) -> Result<(), NatsRuntimeError> {
+    let result_route = (config.result_subject.as_str(), config.result_stream.as_str());
+    let dead_route = (config.dead_subject.as_str(), config.dead_stream.as_str());
     let payload = message.payload.as_ref();
     let delivery_attempt = message
         .info()
@@ -276,7 +278,7 @@ async fn handle_message(
             delivery_attempt,
             config.max_deliver,
         );
-        publish_json(context, &config.dead_subject, &event).await?;
+        publish_json(context, dead_route, &event).await?;
         message.ack_with(jetstream::AckKind::Term).await?;
         return Ok(());
     }
@@ -292,7 +294,7 @@ async fn handle_message(
                 delivery_attempt,
                 config.max_deliver,
             );
-            publish_json(context, &config.dead_subject, &event).await?;
+            publish_json(context, dead_route, &event).await?;
             message.ack_with(jetstream::AckKind::Term).await?;
             return Ok(());
         }
@@ -307,7 +309,7 @@ async fn handle_message(
             delivery_attempt,
             config.max_deliver,
         );
-        publish_json(context, &config.dead_subject, &event).await?;
+        publish_json(context, dead_route, &event).await?;
         message.ack_with(jetstream::AckKind::Term).await?;
         return Ok(());
     }
@@ -321,7 +323,7 @@ async fn handle_message(
             delivery_attempt,
             config.max_deliver,
         );
-        publish_json(context, &config.dead_subject, &event).await?;
+        publish_json(context, dead_route, &event).await?;
         message.ack_with(jetstream::AckKind::Term).await?;
         return Ok(());
     }
@@ -341,7 +343,7 @@ async fn handle_message(
         emitted_at_ms: now_ms(),
     };
 
-    if let Err(error) = publish_json(context, &config.result_subject, &result).await {
+    if let Err(error) = publish_json(context, result_route, &result).await {
         match disposition_for_result_publish_failure(
             outcome.class,
             delivery_attempt,
@@ -363,7 +365,7 @@ async fn handle_message(
                     delivery_attempt,
                     config.max_deliver,
                 );
-                if let Err(dead_error) = publish_json(context, &config.dead_subject, &event).await {
+                if let Err(dead_error) = publish_json(context, dead_route, &event).await {
                     tracing::error!(
                         %dead_error,
                         "JetStream result and dead-letter publication both failed after terminal provider outcome; terminating source message to prevent duplicate irreversible delivery"
@@ -396,7 +398,7 @@ async fn handle_message(
                 delivery_attempt,
                 config.max_deliver,
             );
-            publish_json(context, &config.dead_subject, &event).await?;
+            publish_json(context, dead_route, &event).await?;
             message.ack_with(jetstream::AckKind::Term).await?;
         }
     }
@@ -500,16 +502,42 @@ pub fn disposition_for_result_publish_failure(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("JetStream publication acknowledgment did not confirm a new record in the expected stream")]
+struct PublicationAckError;
+
+fn validate_publication_ack(
+    expected_stream: &str,
+    ack: &jetstream::publish::PublishAck,
+) -> Result<(), PublicationAckError> {
+    if !expected_stream.is_empty()
+        && ack.stream == expected_stream
+        && ack.sequence > 0
+        && !ack.duplicate
+    {
+        Ok(())
+    } else {
+        Err(PublicationAckError)
+    }
+}
+
 async fn publish_json<T: Serialize>(
     context: &jetstream::Context,
-    subject: &str,
+    route: (&str, &str),
     value: &T,
 ) -> Result<(), NatsRuntimeError> {
+    let (subject, expected_stream) = route;
     let payload = serde_json::to_vec(value)?;
-    context
-        .publish(subject.to_owned(), payload.into())
+    // Ask the broker to reject a misrouted publication before storage. Do not
+    // treat an acknowledgment for another stream or an unbound duplicate as
+    // evidence for this message.
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert(async_nats::header::NATS_EXPECTED_STREAM, expected_stream);
+    let ack = context
+        .publish_with_headers(subject.to_owned(), headers, payload.into())
         .await?
         .await?;
+    validate_publication_ack(expected_stream, &ack)?;
     Ok(())
 }
 
@@ -658,6 +686,31 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn publication_ack_admission_rejects_wrong_stream_zero_and_duplicate() {
+        for expected in [DEFAULT_RESULT_STREAM, DEFAULT_DEAD_STREAM, ""] {
+            for actual in [DEFAULT_RESULT_STREAM, DEFAULT_DEAD_STREAM, ""] {
+                for sequence in [0, 1, u64::MAX] {
+                    for duplicate in [false, true] {
+                        let ack = jetstream::publish::PublishAck {
+                            stream: actual.to_owned(),
+                            sequence,
+                            duplicate,
+                            ..Default::default()
+                        };
+                        let expected_ok =
+                            !expected.is_empty() && actual == expected && sequence > 0 && !duplicate;
+                        assert_eq!(
+                            validate_publication_ack(expected, &ack).is_ok(),
+                            expected_ok
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     use crate::contracts::{Notification, ProviderKind, PushOptions, PushTarget};
     use crate::dispatch::ProviderSlot;
     use crate::provider::{ProviderReadiness, PushProvider};

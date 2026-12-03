@@ -75,3 +75,13 @@ mutation granting early produces a duplicate-dispatch counterexample. This
 models the relevant file/directory sync contract, not actual power loss,
 filesystem failure modes or distributed ownership. It assumes the file
 contents were synced before link and the trusted directory remains stable.
+
+### Live publication acknowledgment boundary
+
+The push handler now sends the expected stream with each result/dead-letter
+publication, and checks the returned broker acknowledgment for that stream,
+a nonzero sequence and a nonduplicate result. This narrows the existing
+publication success condition; it is not a durable local publication receipt,
+not a proof of broker storage configuration or physical persistence, and does
+not fix the documented dual-publication failure Term policy. No source-message
+settlement is newly authorized by an ambiguous acknowledgment.
