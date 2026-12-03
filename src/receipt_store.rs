@@ -31,6 +31,16 @@ pub enum StoreError {
     Encoding(#[from] serde_json::Error),
 }
 
+/// A one-shot initial-dispatch reservation, not a retry authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitialClaim {
+    Acquired,
+    PreviouslyClaimed,
+    TerminalRecorded,
+}
+
+const CLAIM_BYTES: &[u8] = b"initial-dispatch:v1\n";
+
 /// The administrator must provision and retain this directory on a local
 /// filesystem supporting atomic hard links and file/directory fsync.
 /// Its parent path must not be replaceable by an untrusted principal.
@@ -120,6 +130,74 @@ impl LocalReceiptStore {
         fs::remove_file(staging)?;
         self.directory.sync_all()?;
         published
+    }
+
+    /// Reserve the first dispatch for this scoped key at most once.
+    ///
+    /// Only Acquired may authorize initial dispatch, and only under a caller
+    /// protocol that uses this store for every initial dispatch. A failed or
+    /// interrupted reservation is ambiguous; never delete it to retry. This
+    /// does not authorize another attempt after a retryable provider outcome.
+    /// Existing receipts deny new claims; independent receipt insertion must
+    /// be coordinated by the caller (not a multi-record atomic transaction).
+    pub fn claim_initial(&self, job: &PushJob) -> Result<InitialClaim, StoreError> {
+        let receipt_path = self.path_for(job)?;
+        let key = receipt_path.file_name().ok_or(StoreError::InvalidRecord)?;
+        let path = self.root.join(format!(".claim-{}", key.to_string_lossy()));
+        if self.get(job)?.is_some() {
+            return Ok(InitialClaim::TerminalRecorded);
+        }
+        if self.read_claim(&path)? {
+            return Ok(InitialClaim::PreviouslyClaimed);
+        }
+        let (staging, mut file) = self.create_staging()?;
+        // HOT-PATH (imperative by design): sync the reservation before
+        // publishing it; only the successful exclusive link wins admission.
+        let claimed = (|| {
+            file.write_all(CLAIM_BYTES)?;
+            file.sync_all()?;
+            match fs::hard_link(&staging, &path) {
+                Ok(()) => {
+                    self.directory.sync_all()?;
+                    Ok(InitialClaim::Acquired)
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if !self.read_claim(&path)? {
+                        return Err(StoreError::InvalidRecord);
+                    }
+                    Ok(InitialClaim::PreviouslyClaimed)
+                }
+                Err(e) => Err(e.into()),
+            }
+        })();
+        drop(file);
+        fs::remove_file(staging)?;
+        self.directory.sync_all()?;
+        let result = claimed?;
+        if self.get(job)?.is_some() {
+            return Ok(InitialClaim::TerminalRecorded);
+        }
+        Ok(result)
+    }
+
+    fn read_claim(&self, path: &Path) -> Result<bool, StoreError> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if !meta.is_file() || meta.len() != CLAIM_BYTES.len() as u64 {
+            return Err(StoreError::InvalidRecord);
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(CLAIM_BYTES.len() as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes != CLAIM_BYTES {
+            return Err(StoreError::InvalidRecord);
+        }
+        self.directory.sync_all()?;
+        Ok(true)
     }
 
     fn create_staging(&self) -> Result<(PathBuf, File), StoreError> {
@@ -276,6 +354,87 @@ mod tests {
         assert!(store.get(&job).is_err());
         assert!(store.record(&job, &receipt).is_err());
         assert_eq!(fs::read(final_path).unwrap(), b"{");
+    }
+
+    #[test]
+    fn initial_claim_is_one_shot_across_reopen_and_isolated_by_scope() {
+        let dir = TestDir::new();
+        let (job, receipt) = fixture();
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        assert_eq!(store.claim_initial(&job).unwrap(), InitialClaim::Acquired);
+        drop(store);
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        assert_eq!(
+            store.claim_initial(&job).unwrap(),
+            InitialClaim::PreviouslyClaimed
+        );
+        let other = PushJob {
+            tenant_id: "tenant-2".to_owned(),
+            ..job.clone()
+        };
+        assert_eq!(store.claim_initial(&other).unwrap(), InitialClaim::Acquired);
+        store.record(&job, &receipt).unwrap();
+        assert_eq!(
+            store.claim_initial(&job).unwrap(),
+            InitialClaim::TerminalRecorded
+        );
+    }
+
+    #[test]
+    fn competing_initial_claims_grant_exactly_one_admission() {
+        let dir = TestDir::new();
+        let (job, _) = fixture();
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let run = || {
+                let store = LocalReceiptStore::open(&dir.0).unwrap();
+                barrier.wait();
+                store.claim_initial(&job).unwrap()
+            };
+            let a = scope.spawn(run);
+            let b = scope.spawn(run);
+            let results = [a.join().unwrap(), b.join().unwrap()];
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|&&r| r == InitialClaim::Acquired)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|&&r| r == InitialClaim::PreviouslyClaimed)
+                    .count(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn corrupt_claim_is_not_replaced_or_reissued() {
+        let dir = TestDir::new();
+        let (job, _) = fixture();
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        let path = dir.0.join(format!(".claim-{}", DeliveryReceiptKey::for_job(&job)));
+        fs::write(&path, b"partial").unwrap();
+        assert!(matches!(
+            store.claim_initial(&job),
+            Err(StoreError::InvalidRecord)
+        ));
+        assert_eq!(fs::read(path).unwrap(), b"partial");
+    }
+
+    #[test]
+    fn receipt_without_claim_denies_initial_dispatch() {
+        let dir = TestDir::new();
+        let (job, receipt) = fixture();
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        store.record(&job, &receipt).unwrap();
+        assert_eq!(
+            store.claim_initial(&job).unwrap(),
+            InitialClaim::TerminalRecorded
+        );
     }
 
     #[test]

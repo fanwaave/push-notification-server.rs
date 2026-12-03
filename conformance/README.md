@@ -56,3 +56,14 @@ reopen, competing writers, conflicts, partial staging, corrupt final records and
 symlink refusal; no power-cut or distributed-storage proof is claimed. This is
 not a durable dispatch claim, retention policy, or live NATS integration. No
 change to the service's read-only root filesystem or settlement path.
+
+### One-shot initial dispatch reservation
+
+`claim_initial` adds a separately persisted initial reservation under the same
+scoped key. Only the first durable exclusive link returns Acquired; replay,
+restart, malformed claim, or an existing terminal receipt cannot authorize a
+new initial dispatch. This does not implement retryable attempts or a lease;
+interrupted reservations intentionally strand work until reviewed reconciliation.
+All callers must participate, and independent terminal receipt writes must be
+coordinated: the two files do not form an atomic multi-record transaction.
+No provider execution or settlement code uses this primitive yet.
