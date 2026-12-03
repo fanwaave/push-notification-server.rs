@@ -15,6 +15,8 @@ pub mod nats_ingestion;
 pub mod provider;
 pub mod providers;
 pub mod receipt;
+#[cfg(unix)]
+pub mod receipt_store;
 pub mod redaction;
 pub mod retry;
 pub mod runtime;

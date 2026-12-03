@@ -42,3 +42,17 @@ codes before ledger insertion. `record_for_job` additionally binds evidence to
 the trusted job's canonical receipt key and identity. This is a structural
 and scope check, not proof of provider authenticity; the in-memory ledger
 is not durable storage and is not yet wired into JetStream settlement.
+
+### Local terminal evidence store
+
+The Unix-only `LocalReceiptStore` provides an opt-in insert-once terminal
+receipt primitive: bounded validated records, private pre-provisioned directory,
+staging file sync, exclusive hard link and directory sync. Reopening validates
+against the trusted original job. It assumes a stable trusted directory and
+local filesystem supporting hard links and durable sync; it is not safe against
+an attacker with write access to that directory or its parents. Stale staging
+files are not authoritative and need operator-managed cleanup. Tests cover
+reopen, competing writers, conflicts, partial staging, corrupt final records and
+symlink refusal; no power-cut or distributed-storage proof is claimed. This is
+not a durable dispatch claim, retention policy, or live NATS integration. No
+change to the service's read-only root filesystem or settlement path.
