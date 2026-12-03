@@ -67,3 +67,11 @@ interrupted reservations intentionally strand work until reviewed reconciliation
 All callers must participate, and independent terminal receipt writes must be
 coordinated: the two files do not form an atomic multi-record transaction.
 No provider execution or settlement code uses this primitive yet.
+
+The independent `claim_crash_model` Rust test explores two workers around
+stage, exclusive link, sync, grant and whole-system crash. Unsynced links
+may survive or disappear. Grant must follow durable publication; a negative
+mutation granting early produces a duplicate-dispatch counterexample. This
+models the relevant file/directory sync contract, not actual power loss,
+filesystem failure modes or distributed ownership. It assumes the file
+contents were synced before link and the trusted directory remains stable.
