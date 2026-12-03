@@ -315,6 +315,30 @@ impl LocalReceiptStore {
         Ok(Some(record))
     }
 
+    /// Verify the exact expected output, using evidence from a trusted publisher.
+    /// The digest must be computed over the exact intended wire bytes by the caller.
+    /// This does not authorize settlement or prove the broker still retains data.
+    pub fn verified_publication(
+        &self,
+        scope: &SourcePublicationScope,
+        kind: PublicationKind,
+        expected_stream: &str,
+        expected_sha256: &str,
+    ) -> Result<Option<PublicationRecord>, StoreError> {
+        if !bounded_name(expected_stream) || !digest_shape(expected_sha256) {
+            return Err(StoreError::InvalidRecord);
+        }
+        match self.publication(scope, kind)? {
+            Some(record)
+                if record.output_stream != expected_stream
+                    || record.output_sha256 != expected_sha256 =>
+            {
+                Err(StoreError::InvalidRecord)
+            }
+            evidence => Ok(evidence),
+        }
+    }
+
     /// Persist a trusted publisher's confirmed output evidence. This does not
     /// itself grant Ack/Term; callers must verify expected route and bytes.
     pub fn record_publication(
@@ -504,6 +528,55 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn verified_publication_exhaustive_binding_matrix() {
+        let dir = TestDir::new();
+        let record = publication_fixture();
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        store.record_publication(&record.source, &record).unwrap();
+        // Exhaust the product of correct/incorrect epoch, source stream,
+        // sequence, payload digest, publication kind, output stream and digest.
+        for mask in 0..128 {
+            let scope = SourcePublicationScope {
+                epoch: if mask & 1 == 0 {
+                    record.source.epoch.clone()
+                } else {
+                    "epoch-2".into()
+                },
+                stream: if mask & 2 == 0 {
+                    record.source.stream.clone()
+                } else {
+                    "OTHER".into()
+                },
+                sequence: record.source.sequence + u64::from(mask & 4 != 0),
+                payload_sha256: if mask & 8 == 0 {
+                    record.source.payload_sha256.clone()
+                } else {
+                    "c".repeat(64)
+                },
+            };
+            let kind = if mask & 16 == 0 {
+                record.kind
+            } else {
+                PublicationKind::DeadLetter
+            };
+            let stream = if mask & 32 == 0 {
+                record.output_stream.as_str()
+            } else {
+                "OTHER_OUTPUT"
+            };
+            let digest = if mask & 64 == 0 {
+                record.output_sha256.clone()
+            } else {
+                "d".repeat(64)
+            };
+            let admitted = store
+                .verified_publication(&scope, kind, stream, &digest)
+                .is_ok_and(|evidence| evidence.is_some());
+            assert_eq!(admitted, mask == 0, "binding mask {mask}");
+        }
     }
 
     #[test]

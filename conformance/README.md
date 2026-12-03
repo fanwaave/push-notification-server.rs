@@ -109,8 +109,15 @@ recreation, or authenticate arbitrary producer-supplied receipts.
 
 The local Unix store can persist insert-once publication evidence scoped by
 operator-provisioned stream epoch, stream name, sequence, payload digest and
-result/DLQ kind. Same epoch/stream/sequence with changed payload fails closed.
+result/DLQ kind. Within a publication kind, the same epoch/stream/sequence with changed
+payload fails closed. Result and DLQ slots are independent; this does not
+implement a cross-kind atomic journal.
 Evidence includes output stream, sequence and output digest; callers still
 must authenticate the publisher and verify route/bytes. The operator must
 rotate the epoch on stream recreation. This primitive does not grant settlement
 or fix the live dual-failure gap, and is not a distributed journal.
+
+The verified lookup additionally requires the expected output stream and exact
+output digest. A 128-case product of seven binding dimensions admits only the
+exact matching stored record. This is bounded lookup-policy verification, not
+a proof of publisher authority, live settlement, or broker retention.
