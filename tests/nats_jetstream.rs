@@ -277,8 +277,7 @@ async fn dual_publication_failure(protected: bool) {
             .create(&journal_dir)
             .unwrap();
         let store = Arc::new(
-            push_notification_server::receipt_store::LocalReceiptStore::open(&journal_dir)
-                .unwrap(),
+            push_notification_server::receipt_store::LocalReceiptStore::open(&journal_dir).unwrap(),
         );
         config = config.with_single_attempt_store(store.clone()).unwrap();
         Some(store)
