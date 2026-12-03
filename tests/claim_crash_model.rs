@@ -134,11 +134,6 @@ fn early_grant_mutation_has_duplicate_dispatch_counterexample() {
     }
     assert_eq!(state.grants, 2);
     assert!(!safe(state));
-    let linked = advance(
-        advance(INITIAL, Stage(0), false).unwrap(),
-        Link(0),
-        false,
-    )
-    .unwrap();
+    let linked = advance(advance(INITIAL, Stage(0), false).unwrap(), Link(0), false).unwrap();
     assert!(advance(linked, Grant(0), false).is_none());
 }
