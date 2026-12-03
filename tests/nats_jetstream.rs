@@ -242,6 +242,17 @@ async fn live_jetstream_retries_redelivers_and_dead_letters_without_leaking_targ
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a live NATS server with JetStream enabled"]
 async fn live_dual_publication_failure_exposes_terminal_receipt_gap() {
+    dual_publication_failure(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a live NATS server with JetStream enabled"]
+async fn live_protected_dispatch_keeps_terminal_evidence_without_premature_term() {
+    dual_publication_failure(true).await;
+}
+
+async fn dual_publication_failure(protected: bool) {
     let mut config = NatsConfig::from_env()
         .expect("NATS configuration")
         .expect("NATS_URL must be configured for this ignored test");
@@ -254,8 +265,28 @@ async fn live_dual_publication_failure_exposes_terminal_receipt_gap() {
     config.dead_subject = format!("fault.dead.{suffix}");
     config.consumer = format!("fault-consumer-{suffix}");
     config.ack_wait = Duration::from_secs(5);
-    config.max_deliver = 3;
+    config.max_deliver = if protected { 1 } else { 3 };
     config.max_concurrency = 1;
+    #[cfg(unix)]
+    let journal_dir = std::env::temp_dir().join(format!("protected-{suffix}"));
+    #[cfg(unix)]
+    let store = if protected {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&journal_dir)
+            .unwrap();
+        let store = Arc::new(
+            push_notification_server::receipt_store::LocalReceiptStore::open(&journal_dir)
+                .unwrap(),
+        );
+        config = config.with_single_attempt_store(store.clone()).unwrap();
+        Some(store)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    assert!(!protected);
 
     let provider = Arc::new(ScriptedProvider {
         retry_calls: AtomicUsize::new(0),
@@ -306,14 +337,48 @@ async fn live_dual_publication_failure_exposes_terminal_receipt_gap() {
         .unwrap()
         .await
         .unwrap();
-    let advisory = next_json(&mut term).await;
-    assert_eq!(advisory["stream_seq"].as_u64(), Some(ack.sequence));
+    if protected {
+        #[cfg(unix)]
+        {
+            let store = store.as_ref().unwrap();
+            let receipt = timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(receipt) = store.get(&envelope.job).unwrap() {
+                        break receipt;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("terminal receipt persisted");
+            assert_eq!(
+                receipt.state,
+                push_notification_server::DeliveryTerminalState::Delivered
+            );
+            assert!(timeout(Duration::from_secs(2), term.next()).await.is_err());
+            assert_eq!(
+                store.claim_initial(&envelope.job).unwrap(),
+                push_notification_server::receipt_store::InitialClaim::TerminalRecorded
+            );
+        }
+    } else {
+        let advisory = next_json(&mut term).await;
+        assert_eq!(advisory["stream_seq"].as_u64(), Some(ack.sequence));
+    }
     assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
 
     for name in [&config.result_stream, &config.dead_stream] {
         let mut stream = context.get_stream(name).await.unwrap();
         assert_eq!(stream.info().await.unwrap().state.messages, 0);
     }
-    eprintln!("KNOWN_DURABILITY_GAP: broker Term without result or DLQ record");
+    if protected {
+        eprintln!("PROTECTED_TERMINAL_RECEIPT: durable record and no observed Term");
+    } else {
+        eprintln!("KNOWN_DURABILITY_GAP: broker Term without result or DLQ record");
+    }
     consumer.abort();
+    #[cfg(unix)]
+    if protected {
+        std::fs::remove_dir_all(journal_dir).unwrap();
+    }
 }

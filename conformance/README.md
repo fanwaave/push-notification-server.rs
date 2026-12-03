@@ -121,3 +121,19 @@ The verified lookup additionally requires the expected output stream and exact
 output digest. A 128-case product of seven binding dimensions admits only the
 exact matching stored record. This is bounded lookup-policy verification, not
 a proof of publisher authority, live settlement, or broker retention.
+
+### Opt-in live single-attempt protected dispatch
+
+On Unix, callers can explicitly select a trusted local store with
+`NatsConfig::with_single_attempt_store` and max_deliver=1. Every participating
+worker claims the job before invoking the provider; only a new durable claim
+permits dispatch. Terminal classification is persisted before output events;
+when both output publications fail, the protected path leaves the source
+unsettled and retains the receipt instead of sending Term. No blind redispatch
+is permitted. The default runtime is unchanged and retains its defect witness.
+This is not production-ready general recovery: no automatic replay/projection,
+no retry scheduling, no multi-node fencing, no cross-record transaction, no
+storage-failure liveness, no broker-retention guarantee. Invalid admitted jobs
+or ambiguous claims can strand work. All relevant dispatchers must participate
+in the same trusted local store; mixing protected and unprotected workers is
+unsupported. Operator intervention and provider evidence remain necessary.

@@ -12,6 +12,10 @@ use tokio::sync::Semaphore;
 use crate::contracts::{ContractVersion, OutcomeClass, PushJob, PushOutcome, TraceMetadata};
 use crate::dispatch::ProviderRegistry;
 use crate::provider::ProviderError;
+#[cfg(unix)]
+use crate::receipt::{DeliveryReceipt, DeliveryReceiptReason, DeliveryTerminalState};
+#[cfg(unix)]
+use crate::receipt_store::{InitialClaim, LocalReceiptStore};
 use crate::redaction::truncate_utf8;
 use crate::validation::validate_push_job;
 
@@ -47,6 +51,8 @@ pub struct NatsConfig {
     pub max_payload_bytes: usize,
     pub max_concurrency: usize,
     envelope_secret: Option<Arc<[u8]>>,
+    #[cfg(unix)]
+    single_attempt_store: Option<Arc<LocalReceiptStore>>,
 }
 
 impl NatsConfig {
@@ -82,7 +88,26 @@ impl NatsConfig {
             )?,
             max_concurrency: positive_usize("NATS_PUSH_MAX_CONCURRENCY", 32)?,
             envelope_secret,
+            #[cfg(unix)]
+            single_attempt_store: None,
         }))
+    }
+
+    /// Opt-in local single-attempt mode. All workers for this delivery scope
+    /// must share the same trusted store; do not mix with legacy dispatchers.
+    /// Interrupted claims intentionally require manual reconciliation.
+    #[cfg(unix)]
+    pub fn with_single_attempt_store(
+        self,
+        store: Arc<LocalReceiptStore>,
+    ) -> Result<Self, NatsConfigError> {
+        if self.max_deliver != 1 {
+            return Err(NatsConfigError::SingleAttemptRequired);
+        }
+        Ok(Self {
+            single_attempt_store: Some(store),
+            ..self
+        })
     }
 
     pub fn envelope_auth_required(&self) -> bool {
@@ -101,6 +126,9 @@ impl NatsConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum NatsConfigError {
+    #[error("local protected dispatch requires max_deliver = 1")]
+    SingleAttemptRequired,
+
     #[error("ENABLE_NATS_ENVELOPE_AUTH is true but NATS_SHARED_SECRET is absent")]
     MissingEnvelopeSecret,
 
@@ -168,6 +196,10 @@ pub async fn run_nats_consumer(
     config: NatsConfig,
     registry: ProviderRegistry,
 ) -> Result<(), NatsRuntimeError> {
+    #[cfg(unix)]
+    if config.single_attempt_store.is_some() && config.max_deliver != 1 {
+        return Err(NatsConfigError::SingleAttemptRequired.into());
+    }
     let client = async_nats::connect(config.url.clone()).await?;
     let context = jetstream::new(client);
     ensure_streams(&context, &config).await?;
@@ -276,6 +308,40 @@ fn validate_source_delivery(
     u64::try_from(delivered).map_err(|_| SourceDeliveryError)
 }
 
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+#[error("protected initial dispatch requires a new durable claim and matching terminal evidence")]
+struct ProtectedDispatchError;
+
+#[cfg(unix)]
+fn terminal_receipt(
+    job: &PushJob,
+    outcome: &PushOutcome,
+) -> Result<DeliveryReceipt, NatsRuntimeError> {
+    if outcome.version != job.version
+        || outcome.job_id != job.job_id
+        || outcome.provider != job.provider
+        || outcome.target_fingerprint != job.target.fingerprint()
+    {
+        return Err(ProtectedDispatchError.into());
+    }
+    use DeliveryReceiptReason as Reason;
+    use DeliveryTerminalState as State;
+    let (state, reason) = match outcome.class {
+        OutcomeClass::Accepted => (State::Delivered, Reason::ProviderConfirmed),
+        OutcomeClass::InvalidToken => (State::Rejected, Reason::InvalidToken),
+        OutcomeClass::InvalidPayload => (State::Rejected, Reason::InvalidPayload),
+        OutcomeClass::PermanentProviderFailure => {
+            (State::PermanentlyFailed, Reason::ProviderPermanentFailure)
+        }
+        OutcomeClass::Throttled
+        | OutcomeClass::TransientProviderFailure
+        | OutcomeClass::InternalFailure => (State::PermanentlyFailed, Reason::RetryBudgetExhausted),
+    };
+    // Deliberately omit arbitrary provider strings from persisted evidence.
+    Ok(DeliveryReceipt::terminal(job, state, reason, 1, None)?)
+}
+
 async fn handle_message(
     context: &jetstream::Context,
     config: &NatsConfig,
@@ -354,6 +420,21 @@ async fn handle_message(
         return Ok(());
     }
 
+    // Protected mode grants only one initial provider invocation across
+    // competing workers and restarts. An ambiguous reservation is never
+    // converted into retry authority.
+    #[cfg(unix)]
+    if let Some(store) = &config.single_attempt_store {
+        let store = Arc::clone(store);
+        let job = envelope.job.clone();
+        if delivery_attempt != 1
+            || tokio::task::spawn_blocking(move || store.claim_initial(&job)).await??
+                != InitialClaim::Acquired
+        {
+            return Err(ProtectedDispatchError.into());
+        }
+    }
+
     let progress_every = (config.ack_wait / 3).max(Duration::from_secs(5));
     let outcome = run_with_ack_progress(
         &message,
@@ -361,6 +442,13 @@ async fn handle_message(
         process_job(registry, &envelope.job),
     )
     .await;
+    #[cfg(unix)]
+    if let Some(store) = &config.single_attempt_store {
+        let store = Arc::clone(store);
+        let job = envelope.job.clone();
+        let receipt = terminal_receipt(&job, &outcome)?;
+        tokio::task::spawn_blocking(move || store.record(&job, &receipt)).await??;
+    }
     let result = PushResultEventV1 {
         schema: RESULT_SCHEMA,
         outcome: outcome.clone(),
@@ -392,6 +480,13 @@ async fn handle_message(
                     config.max_deliver,
                 );
                 if let Err(dead_error) = publish_json(context, dead_route, &event).await {
+                    #[cfg(unix)]
+                    if config.single_attempt_store.is_some() {
+                        // Durable terminal evidence exists, but neither output
+                        // was confirmed. Leave the source unsettled for an
+                        // operator; a stored claim prevents blind redispatch.
+                        return Err(dead_error);
+                    }
                     tracing::error!(
                         %dead_error,
                         "JetStream result and dead-letter publication both failed after terminal provider outcome; terminating source message to prevent duplicate irreversible delivery"
