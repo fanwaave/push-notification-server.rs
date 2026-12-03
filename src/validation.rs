@@ -4,7 +4,7 @@ use url::Url;
 
 use crate::contracts::{PushJob, PushTarget};
 
-const MAX_ID_BYTES: usize = 128;
+pub(crate) const MAX_ID_BYTES: usize = 128;
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
 const MAX_TITLE_BYTES: usize = 256;
 const MAX_BODY_BYTES: usize = 4_096;
@@ -83,7 +83,11 @@ pub fn validate_push_job(job: &PushJob) -> Result<(), Vec<ValidationError>> {
     }
 }
 
-fn identifier_errors(field: &'static str, value: &str, max_bytes: usize) -> Vec<ValidationError> {
+pub(crate) fn identifier_errors(
+    field: &'static str,
+    value: &str,
+    max_bytes: usize,
+) -> Vec<ValidationError> {
     if value.trim().is_empty() {
         return vec![ValidationError::Required { field }];
     }

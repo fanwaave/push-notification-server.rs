@@ -35,3 +35,10 @@ atomically bridge an external provider side effect and a local journal write.
 An implementation needs authoritative provider idempotency/evidence or manual
 reconciliation for ambiguous outcomes, key scoping and retention, atomic
 storage semantics, and live fault injection. The current handler is unchanged.
+
+Receipt admission now validates canonical digest shape, provider/fingerprint
+agreement, bounded identifiers, state/reason/attempt consistency and provider
+codes before ledger insertion. `record_for_job` additionally binds evidence to
+the trusted job's canonical receipt key and identity. This is a structural
+and scope check, not proof of provider authenticity; the in-memory ledger
+is not durable storage and is not yet wired into JetStream settlement.

@@ -145,36 +145,7 @@ impl DeliveryReceipt {
         attempts: u16,
         provider_code: Option<&str>,
     ) -> Result<Self, ReceiptError> {
-        if !reason.valid_for(state) {
-            return Err(ReceiptError::InconsistentStateReason { state, reason });
-        }
-        if attempts > MAX_DELIVERY_ATTEMPTS {
-            return Err(ReceiptError::TooManyAttempts {
-                attempts,
-                maximum: MAX_DELIVERY_ATTEMPTS,
-            });
-        }
-        if reason.requires_provider_attempt() && attempts == 0 {
-            return Err(ReceiptError::MissingProviderAttempt { reason });
-        }
-        if provider_code.is_some()
-            && !matches!(
-                reason,
-                DeliveryReceiptReason::ProviderConfirmed
-                    | DeliveryReceiptReason::InvalidToken
-                    | DeliveryReceiptReason::ProviderPermanentFailure
-                    | DeliveryReceiptReason::RetryBudgetExhausted
-            )
-        {
-            return Err(ReceiptError::UnexpectedProviderCode { reason });
-        }
-
-        let provider_code = provider_code
-            .map(validate_provider_code)
-            .transpose()?
-            .map(ToOwned::to_owned);
-
-        Ok(Self {
+        let receipt = Self {
             version: job.version,
             receipt_key: DeliveryReceiptKey::for_job(job),
             job_id: job.job_id.clone(),
@@ -183,9 +154,97 @@ impl DeliveryReceipt {
             state,
             reason,
             attempts,
-            provider_code,
-        })
+            provider_code: provider_code.map(ToOwned::to_owned),
+        };
+        receipt.validate()?;
+        Ok(receipt)
     }
+
+    /// Validate the wire representation again at the reconciliation boundary.
+    /// Public fields and deserialization do not imply constructor validation.
+    pub fn validate(&self) -> Result<(), ReceiptError> {
+        if !canonical_digest(self.receipt_key.as_str(), RECEIPT_KEY_PREFIX, 64) {
+            return Err(ReceiptError::InvalidReceiptKey);
+        }
+        if !canonical_digest(
+            self.target_fingerprint
+                .as_str()
+                .strip_prefix(self.provider.as_str())
+                .unwrap_or(""),
+            ":",
+            24,
+        ) {
+            return Err(ReceiptError::InvalidTargetFingerprint);
+        }
+        if !crate::validation::identifier_errors(
+            "job_id",
+            &self.job_id,
+            crate::validation::MAX_ID_BYTES,
+        )
+        .is_empty()
+        {
+            return Err(ReceiptError::InvalidReceiptJobId);
+        }
+        if !self.reason.valid_for(self.state) {
+            return Err(ReceiptError::InconsistentStateReason {
+                state: self.state,
+                reason: self.reason,
+            });
+        }
+        if self.attempts > MAX_DELIVERY_ATTEMPTS {
+            return Err(ReceiptError::TooManyAttempts {
+                attempts: self.attempts,
+                maximum: MAX_DELIVERY_ATTEMPTS,
+            });
+        }
+        if self.reason.requires_provider_attempt() && self.attempts == 0 {
+            return Err(ReceiptError::MissingProviderAttempt {
+                reason: self.reason,
+            });
+        }
+        if self.provider_code.is_some()
+            && !matches!(
+                self.reason,
+                DeliveryReceiptReason::ProviderConfirmed
+                    | DeliveryReceiptReason::InvalidToken
+                    | DeliveryReceiptReason::ProviderPermanentFailure
+                    | DeliveryReceiptReason::RetryBudgetExhausted
+            )
+        {
+            return Err(ReceiptError::UnexpectedProviderCode {
+                reason: self.reason,
+            });
+        }
+        if let Some(code) = self.provider_code.as_deref() {
+            validate_provider_code(code)?;
+        }
+        Ok(())
+    }
+
+    /// Bind evidence to a trusted original job before inserting it.
+    /// A correctly shaped digest alone is not proof of receipt provenance.
+    pub fn validate_for_job(&self, job: &PushJob) -> Result<(), ReceiptError> {
+        self.validate()?;
+        if self.version != job.version
+            || self.receipt_key != DeliveryReceiptKey::for_job(job)
+            || self.job_id != job.job_id
+            || self.provider != job.provider
+            || self.provider != job.target.provider()
+            || self.target_fingerprint != job.target.fingerprint()
+        {
+            return Err(ReceiptError::ReceiptJobMismatch);
+        }
+        Ok(())
+    }
+}
+
+fn canonical_digest(value: &str, prefix: &str, hex_len: usize) -> bool {
+    value.strip_prefix(prefix).is_some_and(|digest| {
+        digest.len() == hex_len
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    })
 }
 
 fn validate_provider_code(value: &str) -> Result<&str, ReceiptError> {
@@ -221,6 +280,7 @@ impl DeliveryReceiptLedger {
         &mut self,
         receipt: DeliveryReceipt,
     ) -> Result<ReceiptRecordResult, ReceiptError> {
+        receipt.validate()?;
         match self.receipts.get(&receipt.receipt_key) {
             None => {
                 self.receipts.insert(receipt.receipt_key.clone(), receipt);
@@ -231,6 +291,16 @@ impl DeliveryReceiptLedger {
                 receipt_key: receipt.receipt_key,
             }),
         }
+    }
+
+    /// Use when reconciling evidence against an authenticated original job.
+    pub fn record_for_job(
+        &mut self,
+        job: &PushJob,
+        receipt: DeliveryReceipt,
+    ) -> Result<ReceiptRecordResult, ReceiptError> {
+        receipt.validate_for_job(job)?;
+        self.record(receipt)
     }
 
     pub fn get(&self, key: &DeliveryReceiptKey) -> Option<&DeliveryReceipt> {
@@ -248,6 +318,18 @@ impl DeliveryReceiptLedger {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ReceiptError {
+    #[error("receipt key is not a canonical v1 digest")]
+    InvalidReceiptKey,
+
+    #[error("target fingerprint is not canonical for the receipt provider")]
+    InvalidTargetFingerprint,
+
+    #[error("receipt job identifier is invalid")]
+    InvalidReceiptJobId,
+
+    #[error("receipt does not match the trusted original job")]
+    ReceiptJobMismatch,
+
     #[error("terminal state {state:?} is inconsistent with reason {reason:?}")]
     InconsistentStateReason {
         state: DeliveryTerminalState,
@@ -419,6 +501,70 @@ mod tests {
             ),
             Err(ReceiptError::TooManyAttempts { .. })
         ));
+    }
+
+    #[test]
+    fn deserialized_receipts_cannot_bypass_ledger_admission() {
+        let job = job("event-1", "device-token-one");
+        let receipt = DeliveryReceipt::terminal(
+            &job,
+            DeliveryTerminalState::Delivered,
+            DeliveryReceiptReason::ProviderConfirmed,
+            1,
+            Some("accepted"),
+        )
+        .unwrap();
+        let wire = serde_json::to_value(&receipt).unwrap();
+        let invalid = [
+            ("receipt_key", serde_json::json!("not-a-digest")),
+            ("target_fingerprint", serde_json::json!("fcm:invalid")),
+            ("provider", serde_json::json!("apns")),
+            ("job_id", serde_json::json!("invalid job")),
+            ("attempts", serde_json::json!(0)),
+            ("attempts", serde_json::json!(65)),
+            ("reason", serde_json::json!("consent_revoked")),
+            ("provider_code", serde_json::json!("invalid provider code")),
+        ];
+        let mut ledger = DeliveryReceiptLedger::default();
+        for (field, value) in invalid {
+            let mut candidate = wire.clone();
+            candidate[field] = value;
+            let forged: DeliveryReceipt = serde_json::from_value(candidate).unwrap();
+            assert!(ledger.record(forged).is_err(), "accepted {field}");
+            assert!(ledger.is_empty());
+        }
+        assert_eq!(
+            ledger.record_for_job(&job, receipt.clone()).unwrap(),
+            ReceiptRecordResult::Recorded
+        );
+        assert_eq!(
+            ledger.record_for_job(&job, receipt).unwrap(),
+            ReceiptRecordResult::AlreadyRecorded
+        );
+    }
+
+    #[test]
+    fn structurally_valid_receipt_cannot_cross_trusted_job_scope() {
+        let original = job("event-1", "device-token-one");
+        let other = job("event-2", "device-token-one");
+        let receipt = DeliveryReceipt::terminal(
+            &original,
+            DeliveryTerminalState::Delivered,
+            DeliveryReceiptReason::ProviderConfirmed,
+            1,
+            None,
+        )
+        .unwrap();
+        let mut ledger = DeliveryReceiptLedger::default();
+        assert_eq!(
+            ledger.record_for_job(&other, receipt.clone()),
+            Err(ReceiptError::ReceiptJobMismatch)
+        );
+        assert!(ledger.is_empty());
+        assert_eq!(
+            ledger.record_for_job(&original, receipt).unwrap(),
+            ReceiptRecordResult::Recorded
+        );
     }
 
     #[test]
