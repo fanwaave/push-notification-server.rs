@@ -918,6 +918,8 @@ mod tests {
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
             max_concurrency: 8,
             envelope_secret: secret.map(|value| Arc::from(value.into_bytes())),
+            #[cfg(unix)]
+            single_attempt_store: None,
         }
     }
 
