@@ -104,3 +104,13 @@ and the delivery attempt must be positive. Invalid metadata no longer
 silently defaults to attempt one. The broker connection is trusted; matching
 names and sequences alone do not establish durable identity across stream
 recreation, or authenticate arbitrary producer-supplied receipts.
+
+### Source-scoped publication evidence (opt-in)
+
+The local Unix store can persist insert-once publication evidence scoped by
+operator-provisioned stream epoch, stream name, sequence, payload digest and
+result/DLQ kind. Same epoch/stream/sequence with changed payload fails closed.
+Evidence includes output stream, sequence and output digest; callers still
+must authenticate the publisher and verify route/bytes. The operator must
+rotate the epoch on stream recreation. This primitive does not grant settlement
+or fix the live dual-failure gap, and is not a distributed journal.

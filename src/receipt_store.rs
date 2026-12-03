@@ -6,6 +6,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::contracts::PushJob;
@@ -37,6 +39,76 @@ pub enum InitialClaim {
     Acquired,
     PreviouslyClaimed,
     TerminalRecorded,
+}
+
+/// Operator-provisioned epoch must change when the broker stream is recreated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourcePublicationScope {
+    pub epoch: String,
+    pub stream: String,
+    pub sequence: u64,
+    pub payload_sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationKind {
+    Result,
+    DeadLetter,
+}
+
+/// Structurally validated evidence from a trusted publisher, not authentication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationRecord {
+    pub source: SourcePublicationScope,
+    pub kind: PublicationKind,
+    pub output_stream: String,
+    pub output_sequence: u64,
+    pub output_sha256: String,
+}
+
+fn bounded_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn digest_shape(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+impl SourcePublicationScope {
+    fn validate(&self) -> Result<(), StoreError> {
+        if bounded_name(&self.epoch)
+            && bounded_name(&self.stream)
+            && self.sequence > 0
+            && digest_shape(&self.payload_sha256)
+        {
+            Ok(())
+        } else {
+            Err(StoreError::InvalidRecord)
+        }
+    }
+}
+
+impl PublicationRecord {
+    fn validate(&self, scope: &SourcePublicationScope) -> Result<(), StoreError> {
+        scope.validate()?;
+        if &self.source == scope
+            && bounded_name(&self.output_stream)
+            && self.output_sequence > 0
+            && digest_shape(&self.output_sha256)
+        {
+            Ok(())
+        } else {
+            Err(StoreError::InvalidRecord)
+        }
+    }
 }
 
 const CLAIM_BYTES: &[u8] = b"initial-dispatch:v1\n";
@@ -200,6 +272,90 @@ impl LocalReceiptStore {
         Ok(true)
     }
 
+    fn publication_path(
+        &self,
+        scope: &SourcePublicationScope,
+        kind: PublicationKind,
+    ) -> Result<PathBuf, StoreError> {
+        scope.validate()?;
+        // Exclude payload digest from the filename: reuse of an epoch/stream/
+        // sequence with different bytes must conflict, not create new authority.
+        let key = serde_json::to_vec(&(&scope.epoch, &scope.stream, scope.sequence, kind))?;
+        let digest = hex::encode(Sha256::digest(key));
+        Ok(self.root.join(format!(".publication-{digest}")))
+    }
+
+    pub fn publication(
+        &self,
+        scope: &SourcePublicationScope,
+        kind: PublicationKind,
+    ) -> Result<Option<PublicationRecord>, StoreError> {
+        let path = self.publication_path(scope, kind)?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !metadata.is_file() || metadata.len() > MAX_RECORD {
+            return Err(StoreError::InvalidRecord);
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_RECORD + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD {
+            return Err(StoreError::InvalidRecord);
+        }
+        let record: PublicationRecord = serde_json::from_slice(&bytes)?;
+        record.validate(scope)?;
+        if record.kind != kind {
+            return Err(StoreError::InvalidRecord);
+        }
+        self.directory.sync_all()?;
+        Ok(Some(record))
+    }
+
+    /// Persist a trusted publisher's confirmed output evidence. This does not
+    /// itself grant Ack/Term; callers must verify expected route and bytes.
+    pub fn record_publication(
+        &self,
+        scope: &SourcePublicationScope,
+        record: &PublicationRecord,
+    ) -> Result<ReceiptRecordResult, StoreError> {
+        record.validate(scope)?;
+        let path = self.publication_path(scope, record.kind)?;
+        let bytes = serde_json::to_vec(record)?;
+        if bytes.len() as u64 > MAX_RECORD {
+            return Err(StoreError::InvalidRecord);
+        }
+        if let Some(existing) = self.publication(scope, record.kind)? {
+            return compare_publication(&existing, record);
+        }
+        let (staging, mut file) = self.create_staging()?;
+        // HOT-PATH (imperative by design): exclusive durable publication.
+        let published = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            match fs::hard_link(&staging, &path) {
+                Ok(()) => {
+                    self.directory.sync_all()?;
+                    Ok(ReceiptRecordResult::Recorded)
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let existing = self
+                        .publication(scope, record.kind)?
+                        .ok_or(StoreError::InvalidRecord)?;
+                    compare_publication(&existing, record)
+                }
+                Err(e) => Err(e.into()),
+            }
+        })();
+        drop(file);
+        fs::remove_file(staging)?;
+        self.directory.sync_all()?;
+        published
+    }
+
     fn create_staging(&self) -> Result<(PathBuf, File), StoreError> {
         for _ in 0..128 {
             let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -218,6 +374,17 @@ impl LocalReceiptStore {
             }
         }
         Err(io::Error::new(io::ErrorKind::AlreadyExists, "staging exhausted").into())
+    }
+}
+
+fn compare_publication(
+    existing: &PublicationRecord,
+    incoming: &PublicationRecord,
+) -> Result<ReceiptRecordResult, StoreError> {
+    if existing == incoming {
+        Ok(ReceiptRecordResult::AlreadyRecorded)
+    } else {
+        Err(StoreError::InvalidRecord)
     }
 }
 
@@ -279,6 +446,96 @@ mod tests {
         )
         .unwrap();
         (job, receipt)
+    }
+
+    fn publication_fixture() -> PublicationRecord {
+        PublicationRecord {
+            source: SourcePublicationScope {
+                epoch: "epoch-1".into(),
+                stream: "PUSH_JOBS".into(),
+                sequence: 7,
+                payload_sha256: "a".repeat(64),
+            },
+            kind: PublicationKind::Result,
+            output_stream: "PUSH_RESULTS".into(),
+            output_sequence: 9,
+            output_sha256: "b".repeat(64),
+        }
+    }
+
+    #[test]
+    fn publication_evidence_survives_reopen_and_binds_payload_and_kind() {
+        let dir = TestDir::new();
+        let record = publication_fixture();
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        assert_eq!(
+            store.record_publication(&record.source, &record).unwrap(),
+            ReceiptRecordResult::Recorded
+        );
+        drop(store);
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        assert_eq!(
+            store.publication(&record.source, record.kind).unwrap(),
+            Some(record.clone())
+        );
+        assert_eq!(
+            store.record_publication(&record.source, &record).unwrap(),
+            ReceiptRecordResult::AlreadyRecorded
+        );
+        let altered = SourcePublicationScope {
+            payload_sha256: "c".repeat(64),
+            ..record.source.clone()
+        };
+        assert!(store.publication(&altered, record.kind).is_err());
+        assert!(store.record_publication(&altered, &record).is_err());
+        assert!(
+            store
+                .publication(&record.source, PublicationKind::DeadLetter)
+                .unwrap()
+                .is_none()
+        );
+        let next_epoch = SourcePublicationScope {
+            epoch: "epoch-2".into(),
+            ..record.source.clone()
+        };
+        assert!(
+            store
+                .publication(&next_epoch, record.kind)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn publication_evidence_rejects_conflict_and_invalid_fields() {
+        let dir = TestDir::new();
+        let record = publication_fixture();
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        store.record_publication(&record.source, &record).unwrap();
+        for altered in [
+            PublicationRecord {
+                output_sequence: 0,
+                ..record.clone()
+            },
+            PublicationRecord {
+                output_sequence: 10,
+                ..record.clone()
+            },
+            PublicationRecord {
+                output_stream: "../other".into(),
+                ..record.clone()
+            },
+            PublicationRecord {
+                output_sha256: "invalid".into(),
+                ..record.clone()
+            },
+        ] {
+            assert!(store.record_publication(&record.source, &altered).is_err());
+        }
+        assert_eq!(
+            store.publication(&record.source, record.kind).unwrap(),
+            Some(record)
+        );
     }
 
     #[test]
