@@ -260,7 +260,10 @@ async fn handle_message(
     registry: &ProviderRegistry,
     message: jetstream::Message,
 ) -> Result<(), NatsRuntimeError> {
-    let result_route = (config.result_subject.as_str(), config.result_stream.as_str());
+    let result_route = (
+        config.result_subject.as_str(),
+        config.result_stream.as_str(),
+    );
     let dead_route = (config.dead_subject.as_str(), config.dead_stream.as_str());
     let payload = message.payload.as_ref();
     let delivery_attempt = message
@@ -699,8 +702,10 @@ mod tests {
                             duplicate,
                             ..Default::default()
                         };
-                        let expected_ok =
-                            !expected.is_empty() && actual == expected && sequence > 0 && !duplicate;
+                        let expected_ok = !expected.is_empty()
+                            && actual == expected
+                            && sequence > 0
+                            && !duplicate;
                         assert_eq!(
                             validate_publication_ack(expected, &ack).is_ok(),
                             expected_ok
