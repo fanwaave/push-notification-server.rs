@@ -94,3 +94,13 @@ advisory for the exact input stream sequence, one mock provider call, and zero
 stored output events. This is a characterization of the current known gap,
 not a desired safety property. Replace the witness with a no-premature-Term
 invariant when reviewed durable reconciliation is wired into the handler.
+
+### Source delivery metadata admission
+
+The live handler rejects unavailable or invalid delivery metadata before
+processing a job, publishing an event or settling the source. The parsed
+stream and consumer must match the configured names; both sequence numbers
+and the delivery attempt must be positive. Invalid metadata no longer
+silently defaults to attempt one. The broker connection is trusted; matching
+names and sequences alone do not establish durable identity across stream
+recreation, or authenticate arbitrary producer-supplied receipts.

@@ -254,6 +254,28 @@ async fn build_consumer(
         .await?)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("JetStream source delivery metadata did not match the configured consumer")]
+struct SourceDeliveryError;
+
+fn validate_source_delivery(
+    expected: (&str, &str),
+    observed: (&str, &str),
+    sequences: (u64, u64, i64),
+) -> Result<u64, SourceDeliveryError> {
+    let (stream_sequence, consumer_sequence, delivered) = sequences;
+    if expected.0.is_empty()
+        || expected.1.is_empty()
+        || expected != observed
+        || stream_sequence == 0
+        || consumer_sequence == 0
+        || delivered <= 0
+    {
+        return Err(SourceDeliveryError);
+    }
+    u64::try_from(delivered).map_err(|_| SourceDeliveryError)
+}
+
 async fn handle_message(
     context: &jetstream::Context,
     config: &NatsConfig,
@@ -266,11 +288,12 @@ async fn handle_message(
     );
     let dead_route = (config.dead_subject.as_str(), config.dead_stream.as_str());
     let payload = message.payload.as_ref();
-    let delivery_attempt = message
-        .info()
-        .ok()
-        .and_then(|info| u64::try_from(info.delivered).ok())
-        .unwrap_or(1);
+    let info = message.info().map_err(|_| SourceDeliveryError)?;
+    let delivery_attempt = validate_source_delivery(
+        (&config.job_stream, &config.consumer),
+        (info.stream, info.consumer),
+        (info.stream_sequence, info.consumer_sequence, info.delivered),
+    )?;
 
     if payload.len() > config.max_payload_bytes {
         let event = dead_letter_for_payload(
@@ -689,6 +712,32 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn source_delivery_admission_checks_route_sequences_and_attempt() {
+        for stream in [DEFAULT_JOB_STREAM, "WRONG", ""] {
+            for consumer in [DEFAULT_CONSUMER, "wrong", ""] {
+                for source_seq in [0, 1, u64::MAX] {
+                    for consumer_seq in [0, 1, u64::MAX] {
+                        for attempt in [i64::MIN, -1, 0, 1, i64::MAX] {
+                            let admitted = validate_source_delivery(
+                                (DEFAULT_JOB_STREAM, DEFAULT_CONSUMER),
+                                (stream, consumer),
+                                (source_seq, consumer_seq, attempt),
+                            );
+                            let valid = stream == DEFAULT_JOB_STREAM
+                                && consumer == DEFAULT_CONSUMER
+                                && source_seq > 0
+                                && consumer_seq > 0
+                                && attempt > 0;
+                            assert_eq!(admitted.ok(), valid.then_some(attempt as u64));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(validate_source_delivery(("", ""), ("", ""), (1, 1, 1)).is_err());
+    }
 
     #[test]
     fn publication_ack_admission_rejects_wrong_stream_zero_and_duplicate() {
