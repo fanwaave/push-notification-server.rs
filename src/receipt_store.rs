@@ -416,7 +416,9 @@ mod tests {
         let dir = TestDir::new();
         let (job, _) = fixture();
         let store = LocalReceiptStore::open(&dir.0).unwrap();
-        let path = dir.0.join(format!(".claim-{}", DeliveryReceiptKey::for_job(&job)));
+        let path = dir
+            .0
+            .join(format!(".claim-{}", DeliveryReceiptKey::for_job(&job)));
         fs::write(&path, b"partial").unwrap();
         assert!(matches!(
             store.claim_initial(&job),
