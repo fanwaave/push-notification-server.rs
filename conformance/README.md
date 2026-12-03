@@ -20,3 +20,18 @@ failures, on exact source heads.
 JetStream storage, credential redaction in real payloads, or physical delivery.
 The service is at-least-once. The existing Rust tests and live NATS CI remain
 required to prove concrete behavior.
+
+## Proposed terminal reconciliation protocol (DEN-1875)
+
+`cargo test --locked --test terminal_reconciliation_model -- --nocapture`
+explores one durable job key with two competing workers, atomic claims and
+journal commits, volatile worker crashes, independent publication failures,
+and recovery from externally verified terminal evidence. It forbids a second
+modeled dispatch and Ack/Term without the corresponding durable publication.
+Unknown outcomes remain unresolved rather than redispatched; a crash after
+claim but before dispatch may strand work. No liveness, real storage, provider
+exactly-once, or production refinement is claimed. A durable claim alone cannot
+atomically bridge an external provider side effect and a local journal write.
+An implementation needs authoritative provider idempotency/evidence or manual
+reconciliation for ambiguous outcomes, key scoping and retention, atomic
+storage semantics, and live fault injection. The current handler is unchanged.
