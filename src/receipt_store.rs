@@ -136,6 +136,37 @@ impl NoEffectObservation {
     }
 }
 
+/// Offline arbitration only. Neither variant grants a provider invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryFenceChoice {
+    ReviewReservation,
+    TerminalVeto,
+}
+
+/// First immutable decision for an exact bound initial attempt. A review
+/// reservation records intent, not authenticated authority or a dispatch grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryFenceRecord {
+    pub payload_sha256: String,
+    pub choice: RetryFenceChoice,
+    pub evidence_sha256: String,
+}
+
+impl RetryFenceRecord {
+    fn validate(&self, digest: &str) -> Result<(), StoreError> {
+        if self.payload_sha256 == digest
+            && digest_shape(digest)
+            && digest_shape(&self.evidence_sha256)
+        {
+            Ok(())
+        } else {
+            Err(StoreError::InvalidRecord)
+        }
+    }
+}
+
 const CLAIM_BYTES: &[u8] = b"initial-dispatch:v1\n";
 
 fn bound_claim_bytes(payload_sha256: &str) -> Result<Vec<u8>, StoreError> {
@@ -431,6 +462,95 @@ impl LocalReceiptStore {
         published
     }
 
+    fn retry_fence_path(&self, job: &PushJob, digest: &str) -> Result<PathBuf, StoreError> {
+        let bytes = bound_claim_bytes(digest)?;
+        if !self.read_claim(&self.claim_path(job)?, &bytes)? {
+            return Err(StoreError::InvalidRecord);
+        }
+        let key = DeliveryReceiptKey::for_job(job);
+        Ok(self.root.join(format!(".retry-fence-{}", key.as_str())))
+    }
+
+    /// Historical arbitration record; callers must not interpret it as live
+    /// authority. In particular, an independent terminal receipt may coexist.
+    pub fn retry_fence(
+        &self,
+        job: &PushJob,
+        digest: &str,
+    ) -> Result<Option<RetryFenceRecord>, StoreError> {
+        let path = self.retry_fence_path(job, digest)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !meta.is_file() || meta.len() > MAX_RECORD {
+            return Err(StoreError::InvalidRecord);
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_RECORD + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD {
+            return Err(StoreError::InvalidRecord);
+        }
+        let record: RetryFenceRecord = serde_json::from_slice(&bytes)?;
+        record.validate(digest)?;
+        self.directory.sync_all()?;
+        Ok(Some(record))
+    }
+
+    /// Atomically select one offline arbitration decision. Both choices
+    /// contend for the same path. A review must match the entire recorded
+    /// observation, including its authority field. This API grants no retry;
+    /// terminal receipts are still separate files and must not be ignored.
+    pub fn record_retry_fence(
+        &self,
+        job: &PushJob,
+        record: &RetryFenceRecord,
+    ) -> Result<ReceiptRecordResult, StoreError> {
+        let digest = &record.payload_sha256;
+        record.validate(digest)?;
+        let path = self.retry_fence_path(job, digest)?;
+        if record.choice == RetryFenceChoice::ReviewReservation {
+            let observation = self
+                .no_effect_observation(job, digest)?
+                .ok_or(StoreError::InvalidRecord)?;
+            let evidence = hex::encode(Sha256::digest(serde_json::to_vec(&observation)?));
+            if evidence != record.evidence_sha256 {
+                return Err(StoreError::InvalidRecord);
+            }
+        }
+        if let Some(existing) = self.retry_fence(job, digest)? {
+            return compare_retry_fence(&existing, record);
+        }
+        let bytes = serde_json::to_vec(record)?;
+        let (staging, mut file) = self.create_staging()?;
+        // HOT-PATH (imperative by design): only one durable exclusive link
+        // can select the immutable arbitration slot.
+        let published = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            match fs::hard_link(&staging, &path) {
+                Ok(()) => {
+                    self.directory.sync_all()?;
+                    Ok(ReceiptRecordResult::Recorded)
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let existing = self
+                        .retry_fence(job, digest)?
+                        .ok_or(StoreError::InvalidRecord)?;
+                    compare_retry_fence(&existing, record)
+                }
+                Err(e) => Err(e.into()),
+            }
+        })();
+        drop(file);
+        fs::remove_file(staging)?;
+        self.directory.sync_all()?;
+        published
+    }
+
     fn publication_path(
         &self,
         scope: &SourcePublicationScope,
@@ -557,6 +677,17 @@ impl LocalReceiptStore {
             }
         }
         Err(io::Error::new(io::ErrorKind::AlreadyExists, "staging exhausted").into())
+    }
+}
+
+fn compare_retry_fence(
+    existing: &RetryFenceRecord,
+    incoming: &RetryFenceRecord,
+) -> Result<ReceiptRecordResult, StoreError> {
+    if existing == incoming {
+        Ok(ReceiptRecordResult::AlreadyRecorded)
+    } else {
+        Err(StoreError::InvalidRecord)
     }
 }
 
@@ -930,6 +1061,81 @@ mod tests {
             store.claim_initial_bound(&job, &digest).unwrap(),
             InitialClaim::TerminalRecorded
         );
+    }
+
+    #[test]
+    fn retry_fence_arbitrates_one_immutable_decision_without_granting_dispatch() {
+        let dir = TestDir::new();
+        let (job, receipt) = fixture();
+        let digest = "a".repeat(64);
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        let observation = NoEffectObservation {
+            attempt: 1,
+            payload_sha256: digest.clone(),
+            authority: "reviewer".into(),
+            evidence_sha256: "b".repeat(64),
+        };
+        let review = RetryFenceRecord {
+            payload_sha256: digest.clone(),
+            choice: RetryFenceChoice::ReviewReservation,
+            evidence_sha256: hex::encode(Sha256::digest(
+                serde_json::to_vec(&observation).unwrap(),
+            )),
+        };
+        let veto = RetryFenceRecord {
+            payload_sha256: digest.clone(),
+            choice: RetryFenceChoice::TerminalVeto,
+            evidence_sha256: "c".repeat(64),
+        };
+        assert!(store.record_retry_fence(&job, &veto).is_err());
+        store.claim_initial_bound(&job, &digest).unwrap();
+        assert!(store.record_retry_fence(&job, &review).is_err());
+        store
+            .record_no_effect_observation(&job, &observation)
+            .unwrap();
+        let wrong = RetryFenceRecord {
+            evidence_sha256: "d".repeat(64),
+            ..review.clone()
+        };
+        assert!(store.record_retry_fence(&job, &wrong).is_err());
+        let barrier = Barrier::new(2);
+        let outcomes = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                store.record_retry_fence(&job, &review)
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                store.record_retry_fence(&job, &veto)
+            });
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        let winner = match &outcomes {
+            [Ok(ReceiptRecordResult::Recorded), Err(StoreError::InvalidRecord)] => review,
+            [Err(StoreError::InvalidRecord), Ok(ReceiptRecordResult::Recorded)] => veto,
+            other => panic!("unexpected arbitration: {other:?}"),
+        };
+        drop(store);
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        assert_eq!(
+            store.retry_fence(&job, &digest).unwrap(),
+            Some(winner.clone())
+        );
+        assert_eq!(
+            store.record_retry_fence(&job, &winner).unwrap(),
+            ReceiptRecordResult::AlreadyRecorded
+        );
+        assert!(store.retry_fence(&job, &"e".repeat(64)).is_err());
+        assert_eq!(
+            store.claim_initial_bound(&job, &digest).unwrap(),
+            InitialClaim::PreviouslyClaimed
+        );
+        store.record(&job, &receipt).unwrap();
+        assert_eq!(
+            store.claim_initial_bound(&job, &digest).unwrap(),
+            InitialClaim::TerminalRecorded
+        );
+        assert_eq!(store.retry_fence(&job, &digest).unwrap(), Some(winner));
     }
 
     fn publication_fixture() -> PublicationRecord {

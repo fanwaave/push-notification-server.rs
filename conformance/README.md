@@ -227,3 +227,15 @@ snapshot mutation violates both revision admission and uniqueness. The model
 assumes an authoritative no-effect oracle and a single atomic durable state;
 it does not implement those assumptions, undo an external effect, or grant
 production retry authority. Liveness and storage refinement remain open.
+
+### Durable offline retry arbitration slot
+
+A separate immutable slot arbitrates ReviewReservation versus TerminalVeto
+for an existing exact-payload claim. Both contend for one exclusive hard
+link, and a review reservation must hash the entire stored observation.
+Identical repeat insertion is idempotent; conflicting choices fail closed.
+The slot is historical evidence only, not a dispatch token. Terminal receipt
+storage remains independent, so a later terminal record can coexist with a
+review reservation; no live retry path reads this API. Provider authority,
+atomic terminal/dispatch integration, quarantine transitions and filesystem
+fault refinement are still required before enabling retries.
