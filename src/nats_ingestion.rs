@@ -272,18 +272,54 @@ async fn build_consumer(
     config: &NatsConfig,
 ) -> Result<jetstream::consumer::PullConsumer, NatsRuntimeError> {
     let stream = context.get_stream(&config.job_stream).await?;
-    Ok(stream
+    let consumer = stream
         .get_or_create_consumer::<jetstream::consumer::pull::Config>(
             &config.consumer,
             jetstream::consumer::pull::Config {
                 durable_name: Some(config.consumer.clone()),
                 filter_subject: config.job_subject.clone(),
+                ack_policy: jetstream::consumer::AckPolicy::Explicit,
                 ack_wait: config.ack_wait,
                 max_deliver: config.max_deliver,
                 ..Default::default()
             },
         )
-        .await?)
+        .await?;
+    #[cfg(unix)]
+    if config.single_attempt_store.is_some() {
+        let info = consumer.cached_info();
+        validate_protected_consumer(config, (&info.stream_name, &info.name), &info.config)?;
+    }
+    Ok(consumer)
+}
+
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+#[error("protected dispatch requires matching broker consumer configuration")]
+struct ProtectedConsumerError;
+
+#[cfg(unix)]
+fn validate_protected_consumer(
+    expected: &NatsConfig,
+    route: (&str, &str),
+    actual: &jetstream::consumer::Config,
+) -> Result<(), ProtectedConsumerError> {
+    if route != (expected.job_stream.as_str(), expected.consumer.as_str())
+        || expected.max_deliver != 1
+        || actual.max_deliver != 1
+        || actual.ack_policy != jetstream::consumer::AckPolicy::Explicit
+        || actual.ack_wait != expected.ack_wait
+        || actual.durable_name.as_deref() != Some(expected.consumer.as_str())
+        || actual.filter_subject != expected.job_subject
+        || !actual.filter_subjects.is_empty()
+        || !actual.backoff.is_empty()
+        || actual.headers_only
+        || actual.deliver_subject.is_some()
+    {
+        Err(ProtectedConsumerError)
+    } else {
+        Ok(())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -945,6 +981,76 @@ mod tests {
             #[cfg(unix)]
             single_attempt_store: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_consumer_rejects_broker_configuration_drift() {
+        use jetstream::consumer::{AckPolicy, Config};
+        let expected = NatsConfig {
+            max_deliver: 1,
+            ..config_with_secret(None)
+        };
+        let good = Config {
+            durable_name: Some(expected.consumer.clone()),
+            filter_subject: expected.job_subject.clone(),
+            ack_policy: AckPolicy::Explicit,
+            ack_wait: expected.ack_wait,
+            max_deliver: 1,
+            ..Default::default()
+        };
+        let route = (expected.job_stream.as_str(), expected.consumer.as_str());
+        assert!(validate_protected_consumer(&expected, route, &good).is_ok());
+        for actual in [
+            Config {
+                max_deliver: 2,
+                ..good.clone()
+            },
+            Config {
+                max_deliver: -1,
+                ..good.clone()
+            },
+            Config {
+                ack_policy: AckPolicy::All,
+                ..good.clone()
+            },
+            Config {
+                ack_wait: Duration::from_secs(1),
+                ..good.clone()
+            },
+            Config {
+                durable_name: None,
+                ..good.clone()
+            },
+            Config {
+                filter_subject: "other".into(),
+                ..good.clone()
+            },
+            Config {
+                filter_subjects: vec!["other".into()],
+                ..good.clone()
+            },
+            Config {
+                backoff: vec![Duration::from_secs(1)],
+                ..good.clone()
+            },
+            Config {
+                headers_only: true,
+                ..good.clone()
+            },
+            Config {
+                deliver_subject: Some("other".into()),
+                ..good.clone()
+            },
+        ] {
+            assert!(validate_protected_consumer(&expected, route, &actual).is_err());
+        }
+        assert!(
+            validate_protected_consumer(&expected, ("other", route.1), &good).is_err()
+        );
+        assert!(
+            validate_protected_consumer(&expected, (route.0, "other"), &good).is_err()
+        );
     }
 
     #[test]

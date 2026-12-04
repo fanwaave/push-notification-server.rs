@@ -173,3 +173,13 @@ crash, and retry after confirmed acceptance. It assumes honest authoritative
 provider evidence; a timeout, transient status, or missing receipt is not
 proof of no effect. This is a proposal, not production retry authorization,
 provider idempotency, multi-worker refinement, or a liveness guarantee.
+
+### Protected broker configuration admission
+
+Protected dispatch checks the actual broker consumer snapshot returned by
+get-or-create, rather than assuming requested settings were applied. It requires
+matching source stream/consumer/durable/filter, explicit acknowledgment,
+one delivery, matching ack wait, no additional filters, no backoff, full
+payloads and pull delivery. This is a startup/reconnect admission check, not
+a fence against administrative configuration changes after admission. Legacy
+consumer behavior remains unchanged; no automatic retry authorization added.
