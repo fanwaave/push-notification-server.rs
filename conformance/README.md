@@ -215,3 +215,15 @@ conflict; the stored authority matches the winner. Neither observation
 regrants dispatch, and a later terminal receipt denies further observation
 lookup. This tests immutable local evidence, not atomic retry admission or
 an authenticated provider attestation.
+
+### Atomic retry fence proposal
+
+A separate bounded two-reviewer state model requires an atomic Reviewed to
+Reserved transition, rather than trusting a snapshot. Terminal evidence
+before reservation blocks it; contradictory evidence after reservation
+quarantines the key. Crash clears volatile owner/snapshots without regrant.
+The strict model checks one grant and one dispatch at most; the stale
+snapshot mutation violates both revision admission and uniqueness. The model
+assumes an authoritative no-effect oracle and a single atomic durable state;
+it does not implement those assumptions, undo an external effect, or grant
+production retry authority. Liveness and storage refinement remain open.
