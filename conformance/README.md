@@ -183,3 +183,8 @@ one delivery, matching ack wait, no additional filters, no backoff, full
 payloads and pull delivery. This is a startup/reconnect admission check, not
 a fence against administrative configuration changes after admission. Legacy
 consumer behavior remains unchanged; no automatic retry authorization added.
+
+The live drift regression pre-creates a durable consumer configured for three
+deliveries and publishes a synthetic job before starting protected dispatch.
+Startup must reject the actual broker snapshot with zero provider calls and no
+terminal receipt. This tests admission, not post-start administrative fencing.

@@ -431,3 +431,83 @@ async fn dual_publication_failure(protected: bool) {
         std::fs::remove_dir_all(journal_dir).unwrap();
     }
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a live NATS server with JetStream enabled"]
+async fn live_protected_consumer_refuses_existing_drift() {
+    use push_notification_server::receipt_store::LocalReceiptStore;
+    use std::os::unix::fs::DirBuilderExt;
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let mut config = NatsConfig::from_env().unwrap().unwrap();
+    let suffix = unique_suffix();
+    config.job_stream = format!("DRIFT_JOBS_{suffix}").replace('-', "_");
+    config.result_stream = format!("DRIFT_RESULTS_{suffix}").replace('-', "_");
+    config.dead_stream = format!("DRIFT_DEAD_{suffix}").replace('-', "_");
+    config.job_subject = format!("drift.jobs.{suffix}");
+    config.result_subject = format!("drift.results.{suffix}");
+    config.dead_subject = format!("drift.dead.{suffix}");
+    config.consumer = format!("drift-consumer-{suffix}");
+    config.max_deliver = 1;
+    config.ack_wait = Duration::from_secs(5);
+    config.max_concurrency = 1;
+    let journal_dir = std::env::temp_dir().join(format!("drift-{suffix}"));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&journal_dir)
+        .unwrap();
+    let _cleanup = Cleanup(journal_dir.clone());
+    let store = Arc::new(LocalReceiptStore::open(&journal_dir).unwrap());
+    config = config.with_single_attempt_store(store.clone()).unwrap();
+
+    let context = jetstream::new(async_nats::connect(config.url.clone()).await.unwrap());
+    let stream = context
+        .create_stream(jetstream::stream::Config {
+            name: config.job_stream.clone(),
+            subjects: vec![config.job_subject.clone()],
+            retention: jetstream::stream::RetentionPolicy::WorkQueue,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(config.consumer.clone()),
+            filter_subject: config.job_subject.clone(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ack_wait: config.ack_wait,
+            max_deliver: 3,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let provider = Arc::new(ScriptedProvider {
+        retry_calls: AtomicUsize::new(0),
+        dead_calls: AtomicUsize::new(0),
+        accepted_calls: AtomicUsize::new(0),
+    });
+    let registry = ProviderRegistry::new()
+        .with_provider(ProviderSlot::Fcm, provider.clone())
+        .unwrap();
+    let job = fcm_job("job-drift", "synthetic-drift-token");
+    publish_envelope(&context, &config.job_subject, job.clone()).await;
+    let error = timeout(Duration::from_secs(10), run_nats_consumer(config, registry))
+        .await
+        .expect("drift must reject before consumption")
+        .expect_err("existing three-delivery consumer must not be admitted");
+    assert!(
+        error
+            .to_string()
+            .contains("protected dispatch requires matching broker consumer configuration")
+    );
+    assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 0);
+    assert!(store.get(&job).unwrap().is_none());
+    eprintln!("PROTECTED_CONSUMER_DRIFT_REJECTED: no provider invocation");
+}
