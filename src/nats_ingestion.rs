@@ -1045,12 +1045,8 @@ mod tests {
         ] {
             assert!(validate_protected_consumer(&expected, route, &actual).is_err());
         }
-        assert!(
-            validate_protected_consumer(&expected, ("other", route.1), &good).is_err()
-        );
-        assert!(
-            validate_protected_consumer(&expected, (route.0, "other"), &good).is_err()
-        );
+        assert!(validate_protected_consumer(&expected, ("other", route.1), &good).is_err());
+        assert!(validate_protected_consumer(&expected, (route.0, "other"), &good).is_err());
     }
 
     #[test]
