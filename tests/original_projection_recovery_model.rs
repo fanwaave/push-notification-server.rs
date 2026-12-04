@@ -87,7 +87,11 @@ fn original_projection_recovery_preserves_one_provider_call_and_ack_order() {
         assert_eq!(violations, 0);
         assert!(states.iter().copied().all(safe));
         assert!(states.iter().any(|s| s[0] > 1 && s[6] == 1));
-        assert!(states.iter().any(|s| s[0] == limit && s[2] == 0 && s[6] == 0));
+        assert!(
+            states
+                .iter()
+                .any(|s| s[0] == limit && s[2] == 0 && s[6] == 0)
+        );
         assert!(states.iter().any(|s| s[4] > 1));
     }
     for limit in 2..=16 {
