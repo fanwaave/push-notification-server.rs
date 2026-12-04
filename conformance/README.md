@@ -188,3 +188,10 @@ The live drift regression pre-creates a durable consumer configured for three
 deliveries and publishes a synthetic job before starting protected dispatch.
 Startup must reject the actual broker snapshot with zero provider calls and no
 terminal receipt. This tests admission, not post-start administrative fencing.
+
+### Abrupt process termination regression
+
+A parent test kills a separate writer process after confirmed durable claim or
+terminal record publication. A new store must deny regrant in both cases and
+recover only the terminal case. This tests process death after the storage
+operation returns, not a crash inside fsync or physical power loss.

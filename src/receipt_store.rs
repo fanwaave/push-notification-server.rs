@@ -582,6 +582,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn killed_process_never_regrants_a_bound_claim() {
+        const PHASE: &str = "FANWAAVE_TEST_KILLED_CLAIM_PHASE";
+        const ROOT: &str = "FANWAAVE_TEST_KILLED_CLAIM_ROOT";
+        const TEST: &str = "receipt_store::tests::killed_process_never_regrants_a_bound_claim";
+        let (job, receipt) = fixture();
+        let digest = "a".repeat(64);
+        if let Some(phase) = std::env::var_os(PHASE) {
+            let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+            let store = LocalReceiptStore::open(&root).unwrap();
+            assert_eq!(
+                store.claim_initial_bound(&job, &digest).unwrap(),
+                InitialClaim::Acquired
+            );
+            if phase == "terminal" {
+                store.record(&job, &receipt).unwrap();
+            } else {
+                assert_eq!(phase, "claim");
+            }
+            // This marker is test synchronization only, never journal evidence.
+            fs::write(root.join("test-ready"), b"ready").unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        for phase in ["claim", "terminal"] {
+            let dir = TestDir::new();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(PHASE, phase)
+                .env(ROOT, &dir.0)
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let ready = loop {
+                if dir.0.join("test-ready").is_file() {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            // Kill even on timeout so a failed regression cannot leak a child.
+            let killed = child.kill();
+            let status = child.wait().unwrap();
+            assert!(ready, "child failed to reach {phase}");
+            killed.unwrap();
+            use std::os::unix::process::ExitStatusExt;
+            assert!(status.signal().is_some(), "child did not die by signal");
+            let store = LocalReceiptStore::open(&dir.0).unwrap();
+            let expected = if phase == "terminal" {
+                InitialClaim::TerminalRecorded
+            } else {
+                InitialClaim::PreviouslyClaimed
+            };
+            assert_eq!(store.claim_initial_bound(&job, &digest).unwrap(), expected);
+            assert_eq!(
+                store.recover_bound_receipt(&job, &digest).unwrap(),
+                (phase == "terminal").then(|| receipt.clone())
+            );
+            assert!(store.claim_initial_bound(&job, &"b".repeat(64)).is_err());
+        }
+    }
+
     fn publication_fixture() -> PublicationRecord {
         PublicationRecord {
             source: SourcePublicationScope {
