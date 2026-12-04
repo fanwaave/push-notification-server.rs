@@ -1078,9 +1078,7 @@ mod tests {
         let review = RetryFenceRecord {
             payload_sha256: digest.clone(),
             choice: RetryFenceChoice::ReviewReservation,
-            evidence_sha256: hex::encode(Sha256::digest(
-                serde_json::to_vec(&observation).unwrap(),
-            )),
+            evidence_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&observation).unwrap())),
         };
         let veto = RetryFenceRecord {
             payload_sha256: digest.clone(),
@@ -1111,8 +1109,14 @@ mod tests {
             [a.join().unwrap(), b.join().unwrap()]
         });
         let winner = match &outcomes {
-            [Ok(ReceiptRecordResult::Recorded), Err(StoreError::InvalidRecord)] => review,
-            [Err(StoreError::InvalidRecord), Ok(ReceiptRecordResult::Recorded)] => veto,
+            [
+                Ok(ReceiptRecordResult::Recorded),
+                Err(StoreError::InvalidRecord),
+            ] => review,
+            [
+                Err(StoreError::InvalidRecord),
+                Ok(ReceiptRecordResult::Recorded),
+            ] => veto,
             other => panic!("unexpected arbitration: {other:?}"),
         };
         drop(store);
