@@ -206,3 +206,12 @@ insertion. The observation is NOT authenticated evidence, proof that dispatch
 occurred, or retry authority. Existing dispatch claims are never regranted.
 Terminal records supersede observations, but independent files are not an
 atomic transaction; no live retry or settlement path uses this API.
+
+### Competing process observation admission
+
+Two independent OS processes attempt conflicting first-attempt observations
+for the same bound key. Exactly one insert may win, the other must report a
+conflict; the stored authority matches the winner. Neither observation
+regrants dispatch, and a later terminal receipt denies further observation
+lookup. This tests immutable local evidence, not atomic retry admission or
+an authenticated provider attestation.

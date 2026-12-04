@@ -841,6 +841,97 @@ mod tests {
         );
     }
 
+    #[test]
+    fn competing_processes_cannot_replace_observation() {
+        const ROLE: &str = "FANWAAVE_TEST_OBSERVATION_ROLE";
+        const ROOT: &str = "FANWAAVE_TEST_OBSERVATION_ROOT";
+        const TEST: &str = "receipt_store::tests::competing_processes_cannot_replace_observation";
+        let (job, receipt) = fixture();
+        let digest = "a".repeat(64);
+        if let Some(role) = std::env::var_os(ROLE) {
+            let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+            let store = LocalReceiptStore::open(&root).unwrap();
+            let authority = role.to_str().unwrap();
+            let observation = NoEffectObservation {
+                attempt: 1,
+                payload_sha256: digest,
+                authority: authority.into(),
+                evidence_sha256: "b".repeat(64),
+            };
+            let outcome = store.record_no_effect_observation(&job, &observation);
+            match outcome {
+                Ok(ReceiptRecordResult::Recorded) => println!("OBSERVATION_WIN:{authority}"),
+                Err(StoreError::InvalidRecord) => println!("OBSERVATION_CONFLICT:{authority}"),
+                other => panic!("unexpected observation result: {other:?}"),
+            }
+            return;
+        }
+
+        let dir = TestDir::new();
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        assert_eq!(
+            store.claim_initial_bound(&job, &digest).unwrap(),
+            InitialClaim::Acquired
+        );
+        let exe = std::env::current_exe().unwrap();
+        let spawn = |role: &str| {
+            std::process::Command::new(&exe)
+                .args(["--exact", TEST, "--nocapture"])
+                .env(ROLE, role)
+                .env(ROOT, &dir.0)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let first = spawn("reviewer-a");
+        let second = spawn("reviewer-b");
+        let outputs = [
+            first.wait_with_output().unwrap(),
+            second.wait_with_output().unwrap(),
+        ];
+        let lines = outputs.map(|output| {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            stdout
+        });
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|s| s.contains("OBSERVATION_WIN:"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|s| s.contains("OBSERVATION_CONFLICT:"))
+                .count(),
+            1
+        );
+        let stored = store.no_effect_observation(&job, &digest).unwrap().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|s| s.contains(&format!("OBSERVATION_WIN:{}", stored.authority)))
+        );
+        assert_eq!(
+            store.claim_initial_bound(&job, &digest).unwrap(),
+            InitialClaim::PreviouslyClaimed
+        );
+        store.record(&job, &receipt).unwrap();
+        assert!(store.no_effect_observation(&job, &digest).is_err());
+        assert_eq!(
+            store.claim_initial_bound(&job, &digest).unwrap(),
+            InitialClaim::TerminalRecorded
+        );
+    }
+
     fn publication_fixture() -> PublicationRecord {
         PublicationRecord {
             source: SourcePublicationScope {
