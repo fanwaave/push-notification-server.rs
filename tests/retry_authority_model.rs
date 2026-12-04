@@ -61,16 +61,16 @@ fn successors(s: State, mutation: Mutation) -> Vec<State> {
             ..s
         });
     }
-    if let Local::Reserved(i) = s.local {
-        if s.calls[i] < 2 {
-            let mut calls = s.calls;
-            calls[i] += 1;
-            next.push(State {
-                local: Local::Dispatched(i),
-                calls,
-                ..s
-            });
-        }
+    if let Local::Reserved(i) = s.local
+        && s.calls[i] < 2
+    {
+        let mut calls = s.calls;
+        calls[i] += 1;
+        next.push(State {
+            local: Local::Dispatched(i),
+            calls,
+            ..s
+        });
     }
     if let Local::Dispatched(i) = s.local {
         for evidence in [Journal::NoEffect, Journal::Accepted] {
