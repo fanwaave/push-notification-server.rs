@@ -242,17 +242,24 @@ async fn live_jetstream_retries_redelivers_and_dead_letters_without_leaking_targ
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a live NATS server with JetStream enabled"]
 async fn live_dual_publication_failure_exposes_terminal_receipt_gap() {
-    dual_publication_failure(false).await;
+    dual_publication_failure(false, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a live NATS server with JetStream enabled"]
 async fn live_protected_dispatch_keeps_terminal_evidence_without_premature_term() {
-    dual_publication_failure(true).await;
+    dual_publication_failure(true, false).await;
 }
 
-async fn dual_publication_failure(protected: bool) {
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a live NATS server with JetStream enabled"]
+async fn live_original_message_projection_recovery() {
+    dual_publication_failure(true, true).await;
+}
+
+async fn dual_publication_failure(protected: bool, recover_original: bool) {
     let mut config = NatsConfig::from_env()
         .expect("NATS configuration")
         .expect("NATS_URL must be configured for this ignored test");
@@ -265,7 +272,7 @@ async fn dual_publication_failure(protected: bool) {
     config.dead_subject = format!("fault.dead.{suffix}");
     config.consumer = format!("fault-consumer-{suffix}");
     config.ack_wait = Duration::from_secs(5);
-    config.max_deliver = if protected { 1 } else { 3 };
+    config.max_deliver = if protected && !recover_original { 1 } else { 3 };
     config.max_concurrency = 1;
     #[cfg(unix)]
     let journal_dir = std::env::temp_dir().join(format!("protected-{suffix}"));
@@ -279,7 +286,11 @@ async fn dual_publication_failure(protected: bool) {
         let store = Arc::new(
             push_notification_server::receipt_store::LocalReceiptStore::open(&journal_dir).unwrap(),
         );
-        config = config.with_single_attempt_store(store.clone()).unwrap();
+        config = if recover_original {
+            config.with_projection_recovery_store(store.clone()).unwrap()
+        } else {
+            config.with_single_attempt_store(store.clone()).unwrap()
+        };
         Some(store)
     } else {
         None
@@ -385,40 +396,62 @@ async fn dual_publication_failure(protected: bool) {
             .unwrap();
         client.flush().await.unwrap();
 
-        let changed = PushJobEnvelopeV1 {
-            job: PushJob {
-                notification: Notification {
-                    body: Some("different payload under the same key".into()),
-                    ..envelope.job.notification.clone()
+        if recover_original {
+            let recovered = next_json(&mut results).await;
+            assert_eq!(recovered["outcome"]["class"], "accepted");
+            assert_eq!(recovered["outcome"]["job_id"], "job-terminal");
+            assert!(recovered["delivery_attempt"].as_u64().unwrap() >= 2);
+            assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let mut source = context.get_stream(&config.job_stream).await.unwrap();
+                    let state = &source.info().await.unwrap().state;
+                    if state.messages == 0 {
+                        assert_eq!(state.last_sequence, ack.sequence);
+                        break;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("original message must be acknowledged");
+            eprintln!("ORIGINAL_PROJECTION_RECOVERED: no republish or redispatch");
+        } else {
+            let changed = PushJobEnvelopeV1 {
+                job: PushJob {
+                    notification: Notification {
+                        body: Some("different payload under the same key".into()),
+                        ..envelope.job.notification.clone()
+                    },
+                    ..envelope.job.clone()
                 },
-                ..envelope.job.clone()
-            },
-            ..envelope.clone()
-        };
-        publish_raw(
-            &context,
-            &config.job_subject,
-            &serde_json::to_vec(&changed).unwrap(),
-        )
-        .await;
-        assert!(
-            timeout(Duration::from_secs(1), results.next())
-                .await
-                .is_err()
-        );
-        assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
-
-        publish_raw(
-            &context,
-            &config.job_subject,
-            &serde_json::to_vec(&envelope).unwrap(),
-        )
-        .await;
-        let recovered = next_json(&mut results).await;
-        assert_eq!(recovered["outcome"]["class"], "accepted");
-        assert_eq!(recovered["outcome"]["job_id"], "job-terminal");
-        assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
-        eprintln!("BOUND_ACCEPTED_REPLAY: exact payload recovered without redispatch");
+                ..envelope.clone()
+            };
+            publish_raw(
+                &context,
+                &config.job_subject,
+                &serde_json::to_vec(&changed).unwrap(),
+            )
+            .await;
+            assert!(
+                timeout(Duration::from_secs(1), results.next())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
+    
+            publish_raw(
+                &context,
+                &config.job_subject,
+                &serde_json::to_vec(&envelope).unwrap(),
+            )
+            .await;
+            let recovered = next_json(&mut results).await;
+            assert_eq!(recovered["outcome"]["class"], "accepted");
+            assert_eq!(recovered["outcome"]["job_id"], "job-terminal");
+            assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
+            eprintln!("BOUND_ACCEPTED_REPLAY: exact payload recovered without redispatch");
+        }
     }
     if protected {
         eprintln!("PROTECTED_TERMINAL_RECEIPT: durable record and no observed Term");

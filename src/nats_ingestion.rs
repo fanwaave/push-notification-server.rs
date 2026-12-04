@@ -53,6 +53,8 @@ pub struct NatsConfig {
     envelope_secret: Option<Arc<[u8]>>,
     #[cfg(unix)]
     single_attempt_store: Option<Arc<LocalReceiptStore>>,
+    #[cfg(unix)]
+    projection_recovery_limit: Option<i64>,
 }
 
 impl NatsConfig {
@@ -90,6 +92,8 @@ impl NatsConfig {
             envelope_secret,
             #[cfg(unix)]
             single_attempt_store: None,
+            #[cfg(unix)]
+            projection_recovery_limit: None,
         }))
     }
 
@@ -106,8 +110,40 @@ impl NatsConfig {
         }
         Ok(Self {
             single_attempt_store: Some(store),
+            projection_recovery_limit: None,
             ..self
         })
+    }
+
+    /// Opt-in broker redelivery of accepted result projections only. The
+    /// provider still has one initial invocation at most. All dispatchers
+    /// must use the same trusted local store; ambiguous claims never retry.
+    #[cfg(unix)]
+    pub fn with_projection_recovery_store(
+        self,
+        store: Arc<LocalReceiptStore>,
+    ) -> Result<Self, NatsConfigError> {
+        if !(2..=16).contains(&self.max_deliver) {
+            return Err(NatsConfigError::ProjectionRecoveryLimit);
+        }
+        Ok(Self {
+            single_attempt_store: Some(store),
+            projection_recovery_limit: Some(self.max_deliver),
+            ..self
+        })
+    }
+
+    #[cfg(unix)]
+    fn protected_delivery_limit(&self) -> i64 {
+        self.projection_recovery_limit.unwrap_or(1)
+    }
+
+    fn provider_delivery_limit(&self) -> i64 {
+        #[cfg(unix)]
+        if self.single_attempt_store.is_some() {
+            return 1;
+        }
+        self.max_deliver
     }
 
     pub fn envelope_auth_required(&self) -> bool {
@@ -128,6 +164,9 @@ impl NatsConfig {
 pub enum NatsConfigError {
     #[error("local protected dispatch requires max_deliver = 1")]
     SingleAttemptRequired,
+
+    #[error("projection recovery requires a matching delivery budget between 2 and 16")]
+    ProjectionRecoveryLimit,
 
     #[error("ENABLE_NATS_ENVELOPE_AUTH is true but NATS_SHARED_SECRET is absent")]
     MissingEnvelopeSecret,
@@ -197,8 +236,10 @@ pub async fn run_nats_consumer(
     registry: ProviderRegistry,
 ) -> Result<(), NatsRuntimeError> {
     #[cfg(unix)]
-    if config.single_attempt_store.is_some() && config.max_deliver != 1 {
-        return Err(NatsConfigError::SingleAttemptRequired.into());
+    if config.single_attempt_store.is_some()
+        && config.max_deliver != config.protected_delivery_limit()
+    {
+        return Err(NatsConfigError::ProjectionRecoveryLimit.into());
     }
     let client = async_nats::connect(config.url.clone()).await?;
     let context = jetstream::new(client);
@@ -305,8 +346,8 @@ fn validate_protected_consumer(
     actual: &jetstream::consumer::Config,
 ) -> Result<(), ProtectedConsumerError> {
     if route != (expected.job_stream.as_str(), expected.consumer.as_str())
-        || expected.max_deliver != 1
-        || actual.max_deliver != 1
+        || expected.max_deliver != expected.protected_delivery_limit()
+        || actual.max_deliver != expected.protected_delivery_limit()
         || actual.ack_policy != jetstream::consumer::AckPolicy::Explicit
         || actual.ack_wait != expected.ack_wait
         || actual.durable_name.as_deref() != Some(expected.consumer.as_str())
@@ -466,27 +507,40 @@ async fn handle_message(
     };
     #[cfg(unix)]
     let outcome = if let Some(store) = &config.single_attempt_store {
-        if delivery_attempt != 1 {
-            return Err(ProtectedDispatchError.into());
-        }
-        let claim_store = Arc::clone(store);
-        let job = envelope.job.clone();
         let payload_digest = hex::encode(Sha256::digest(payload));
-        let digest = payload_digest.clone();
-        match tokio::task::spawn_blocking(move || claim_store.claim_initial_bound(&job, &digest))
-            .await??
-        {
+        let store = Arc::clone(store);
+        let job = envelope.job.clone();
+        let admission = tokio::task::spawn_blocking(move || {
+            if delivery_attempt == 1 {
+                store.claim_initial_bound(&job, &payload_digest)
+            } else if store.recover_bound_receipt(&job, &payload_digest)?.is_some() {
+                // Read-only admission: redelivery cannot acquire a claim.
+                Ok(InitialClaim::TerminalRecorded)
+            } else {
+                Ok(InitialClaim::PreviouslyClaimed)
+            }
+        })
+        .await??;
+        match admission {
             InitialClaim::Acquired => {
                 let outcome = dispatch().await;
                 let receipt = terminal_receipt(&envelope.job, &outcome)?;
-                let store = Arc::clone(store);
+                let store = Arc::clone(config.single_attempt_store.as_ref().unwrap());
                 let job = envelope.job.clone();
                 tokio::task::spawn_blocking(move || store.record(&job, &receipt)).await??;
                 outcome
             }
             InitialClaim::TerminalRecorded => {
-                let store = Arc::clone(store);
+                if delivery_attempt != 1
+                    && !config.projection_recovery_limit.is_some_and(|limit| {
+                        delivery_attempt <= u64::try_from(limit).unwrap_or(0)
+                    })
+                {
+                    return Err(ProtectedDispatchError.into());
+                }
+                let store = Arc::clone(config.single_attempt_store.as_ref().unwrap());
                 let job = envelope.job.clone();
+                let payload_digest = hex::encode(Sha256::digest(payload));
                 let receipt = tokio::task::spawn_blocking(move || {
                     store.recover_bound_receipt(&job, &payload_digest)
                 })
@@ -498,8 +552,6 @@ async fn handle_message(
                 {
                     return Err(ProtectedDispatchError.into());
                 }
-                // Reconstruct only the canonical accepted result. Provider
-                // details are intentionally not persisted or reconstructed.
                 PushOutcome::accepted(&envelope.job)
             }
             InitialClaim::PreviouslyClaimed => return Err(ProtectedDispatchError.into()),
@@ -518,10 +570,20 @@ async fn handle_message(
     };
 
     if let Err(error) = publish_json(context, result_route, &result).await {
+        #[cfg(unix)]
+        if outcome.class == OutcomeClass::Accepted
+            && config.projection_recovery_limit.is_some_and(|limit| {
+                delivery_attempt < u64::try_from(limit).unwrap_or(0)
+            })
+        {
+            // The accepted receipt is durable. Let the same source message
+            // redeliver after ack_wait; never authorize provider retry.
+            return Err(error);
+        }
         match disposition_for_result_publish_failure(
             outcome.class,
             delivery_attempt,
-            config.max_deliver,
+            config.provider_delivery_limit(),
             config.nak_delay,
         ) {
             NatsDisposition::Ack => message.ack().await?,
@@ -561,7 +623,7 @@ async fn handle_message(
     match disposition_for_outcome(
         outcome.class,
         delivery_attempt,
-        config.max_deliver,
+        config.provider_delivery_limit(),
         config.nak_delay,
     ) {
         NatsDisposition::Ack => message.ack().await?,
@@ -980,6 +1042,8 @@ mod tests {
             envelope_secret: secret.map(|value| Arc::from(value.into_bytes())),
             #[cfg(unix)]
             single_attempt_store: None,
+            #[cfg(unix)]
+            projection_recovery_limit: None,
         }
     }
 

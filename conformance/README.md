@@ -239,3 +239,17 @@ storage remains independent, so a later terminal record can coexist with a
 review reservation; no live retry path reads this API. Provider authority,
 atomic terminal/dispatch integration, quarantine transitions and filesystem
 fault refinement are still required before enabling retries.
+
+### Opt-in original-message projection recovery
+
+The Unix protected configuration can select a separate bounded broker delivery
+budget (2 through 16) while retaining exactly one initial provider invocation.
+Only first deliveries may acquire the claim. Subsequent deliveries can only
+read an exact payload-bound confirmed accepted receipt; absent, ambiguous,
+nonaccepted or mismatched evidence fails closed. Accepted result publication
+failure before the delivery budget expires leaves the original message
+unsettled for broker redelivery. Provider retry policy remains single-attempt.
+This is bounded result projection recovery, not provider retry or exactly-once
+publication; duplicate result projections remain possible. Existing single-
+attempt configuration and legacy mode remain unchanged. All workers must
+participate with the same trusted store. No automatic configuration rollout.
