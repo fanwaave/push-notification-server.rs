@@ -17,6 +17,7 @@ use tokio::time::{sleep, timeout};
 struct ScriptedProvider {
     retry_calls: AtomicUsize,
     dead_calls: AtomicUsize,
+    accepted_calls: AtomicUsize,
 }
 
 impl ScriptedProvider {
@@ -54,7 +55,10 @@ impl PushProvider for ScriptedProvider {
                 self.dead_calls.fetch_add(1, Ordering::SeqCst);
                 Err(Self::transient_failure())
             }
-            _ => Ok(PushOutcome::accepted(job)),
+            _ => {
+                self.accepted_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(PushOutcome::accepted(job))
+            }
         }
     }
 }
@@ -154,6 +158,7 @@ async fn live_jetstream_retries_redelivers_and_dead_letters_without_leaking_targ
     let provider = Arc::new(ScriptedProvider {
         retry_calls: AtomicUsize::new(0),
         dead_calls: AtomicUsize::new(0),
+        accepted_calls: AtomicUsize::new(0),
     });
     let registry = ProviderRegistry::new()
         .with_provider(ProviderSlot::Fcm, provider.clone())
@@ -229,4 +234,314 @@ async fn live_jetstream_retries_redelivers_and_dead_letters_without_leaking_targ
     assert!(!poison.to_string().contains("poison-secret"));
 
     consumer.abort();
+}
+
+// Characterization of the known production durability gap. This is not a
+// desired settlement invariant; a reviewed reconciliation fix must replace
+// this witness with an assertion that termination requires durable evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a live NATS server with JetStream enabled"]
+async fn live_dual_publication_failure_exposes_terminal_receipt_gap() {
+    dual_publication_failure(false, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a live NATS server with JetStream enabled"]
+async fn live_protected_dispatch_keeps_terminal_evidence_without_premature_term() {
+    dual_publication_failure(true, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a live NATS server with JetStream enabled"]
+async fn live_original_message_projection_recovery() {
+    dual_publication_failure(true, true).await;
+}
+
+async fn dual_publication_failure(protected: bool, recover_original: bool) {
+    let mut config = NatsConfig::from_env()
+        .expect("NATS configuration")
+        .expect("NATS_URL must be configured for this ignored test");
+    let suffix = unique_suffix();
+    config.job_stream = format!("FAULT_JOBS_{suffix}").replace('-', "_");
+    config.result_stream = format!("FAULT_RESULTS_{suffix}").replace('-', "_");
+    config.dead_stream = format!("FAULT_DEAD_{suffix}").replace('-', "_");
+    config.job_subject = format!("fault.jobs.{suffix}");
+    config.result_subject = format!("fault.results.{suffix}");
+    config.dead_subject = format!("fault.dead.{suffix}");
+    config.consumer = format!("fault-consumer-{suffix}");
+    config.ack_wait = Duration::from_secs(5);
+    config.max_deliver = if protected && !recover_original { 1 } else { 3 };
+    config.max_concurrency = 1;
+    #[cfg(unix)]
+    let journal_dir = std::env::temp_dir().join(format!("protected-{suffix}"));
+    #[cfg(unix)]
+    let store = if protected {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&journal_dir)
+            .unwrap();
+        let store = Arc::new(
+            push_notification_server::receipt_store::LocalReceiptStore::open(&journal_dir).unwrap(),
+        );
+        config = if recover_original {
+            config
+                .with_projection_recovery_store(store.clone())
+                .unwrap()
+        } else {
+            config.with_single_attempt_store(store.clone()).unwrap()
+        };
+        Some(store)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    assert!(!protected);
+
+    let provider = Arc::new(ScriptedProvider {
+        retry_calls: AtomicUsize::new(0),
+        dead_calls: AtomicUsize::new(0),
+        accepted_calls: AtomicUsize::new(0),
+    });
+    let registry = ProviderRegistry::new()
+        .with_provider(ProviderSlot::Fcm, provider.clone())
+        .expect("scripted provider");
+    let client = async_nats::connect(config.url.clone()).await.unwrap();
+    let context = jetstream::new(client.clone());
+
+    // Force real broker rejection rather than a mocked publish error.
+    // Both streams exist, but neither can accept the emitted JSON event.
+    for (name, subject) in [
+        (&config.result_stream, &config.result_subject),
+        (&config.dead_stream, &config.dead_subject),
+    ] {
+        context
+            .create_stream(jetstream::stream::Config {
+                name: name.clone(),
+                subjects: vec![subject.clone()],
+                max_message_size: 1,
+                ..Default::default()
+            })
+            .await
+            .expect("create publication-failure stream");
+    }
+    let mut term = client
+        .subscribe(format!(
+            "$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED.{}.{}",
+            config.job_stream, config.consumer
+        ))
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+
+    let consumer_config = config.clone();
+    let consumer = tokio::spawn(async move { run_nats_consumer(consumer_config, registry).await });
+    let envelope = PushJobEnvelopeV1::new(fcm_job("job-terminal", "synthetic-fault-token"));
+    wait_for_stream(&context, &config.job_stream).await;
+    let ack = context
+        .publish(
+            config.job_subject.clone(),
+            serde_json::to_vec(&envelope).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    if protected {
+        #[cfg(unix)]
+        {
+            let store = store.as_ref().unwrap();
+            let receipt = timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(receipt) = store.get(&envelope.job).unwrap() {
+                        break receipt;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("terminal receipt persisted");
+            assert_eq!(
+                receipt.state,
+                push_notification_server::DeliveryTerminalState::Delivered
+            );
+            assert!(timeout(Duration::from_secs(2), term.next()).await.is_err());
+            assert_eq!(
+                store.claim_initial(&envelope.job).unwrap(),
+                push_notification_server::receipt_store::InitialClaim::TerminalRecorded
+            );
+        }
+    } else {
+        let advisory = next_json(&mut term).await;
+        assert_eq!(advisory["stream_seq"].as_u64(), Some(ack.sequence));
+    }
+    assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
+
+    for name in [&config.result_stream, &config.dead_stream] {
+        let mut stream = context.get_stream(name).await.unwrap();
+        assert_eq!(stream.info().await.unwrap().state.messages, 0);
+    }
+    #[cfg(unix)]
+    if protected {
+        // Restore the output route. Recovery mode waits for the original
+        // broker redelivery; single-attempt mode republishes a new message.
+        let mut stream = context.get_stream(&config.result_stream).await.unwrap();
+        let mut output_config = stream.info().await.unwrap().config.clone();
+        output_config.max_message_size = 65536;
+        context.update_stream(output_config).await.unwrap();
+        let mut results = client
+            .subscribe(config.result_subject.clone())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+
+        if recover_original {
+            let recovered = next_json(&mut results).await;
+            assert_eq!(recovered["outcome"]["class"], "accepted");
+            assert_eq!(recovered["outcome"]["job_id"], "job-terminal");
+            assert!(recovered["delivery_attempt"].as_u64().unwrap() >= 2);
+            assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let mut source = context.get_stream(&config.job_stream).await.unwrap();
+                    let state = &source.info().await.unwrap().state;
+                    if state.messages == 0 {
+                        assert_eq!(state.last_sequence, ack.sequence);
+                        break;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("original message must be acknowledged");
+            eprintln!("ORIGINAL_PROJECTION_RECOVERED: no republish or redispatch");
+        } else {
+            let changed = PushJobEnvelopeV1 {
+                job: PushJob {
+                    notification: Notification {
+                        body: Some("different payload under the same key".into()),
+                        ..envelope.job.notification.clone()
+                    },
+                    ..envelope.job.clone()
+                },
+                ..envelope.clone()
+            };
+            publish_raw(
+                &context,
+                &config.job_subject,
+                &serde_json::to_vec(&changed).unwrap(),
+            )
+            .await;
+            assert!(
+                timeout(Duration::from_secs(1), results.next())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
+
+            publish_raw(
+                &context,
+                &config.job_subject,
+                &serde_json::to_vec(&envelope).unwrap(),
+            )
+            .await;
+            let recovered = next_json(&mut results).await;
+            assert_eq!(recovered["outcome"]["class"], "accepted");
+            assert_eq!(recovered["outcome"]["job_id"], "job-terminal");
+            assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
+            eprintln!("BOUND_ACCEPTED_REPLAY: exact payload recovered without redispatch");
+        }
+    }
+    if protected {
+        eprintln!("PROTECTED_TERMINAL_RECEIPT: durable record and no observed Term");
+    } else {
+        eprintln!("KNOWN_DURABILITY_GAP: broker Term without result or DLQ record");
+    }
+    consumer.abort();
+    #[cfg(unix)]
+    if protected {
+        std::fs::remove_dir_all(journal_dir).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a live NATS server with JetStream enabled"]
+async fn live_protected_consumer_refuses_existing_drift() {
+    use push_notification_server::receipt_store::LocalReceiptStore;
+    use std::os::unix::fs::DirBuilderExt;
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let mut config = NatsConfig::from_env().unwrap().unwrap();
+    let suffix = unique_suffix();
+    config.job_stream = format!("DRIFT_JOBS_{suffix}").replace('-', "_");
+    config.result_stream = format!("DRIFT_RESULTS_{suffix}").replace('-', "_");
+    config.dead_stream = format!("DRIFT_DEAD_{suffix}").replace('-', "_");
+    config.job_subject = format!("drift.jobs.{suffix}");
+    config.result_subject = format!("drift.results.{suffix}");
+    config.dead_subject = format!("drift.dead.{suffix}");
+    config.consumer = format!("drift-consumer-{suffix}");
+    config.max_deliver = 1;
+    config.ack_wait = Duration::from_secs(5);
+    config.max_concurrency = 1;
+    let journal_dir = std::env::temp_dir().join(format!("drift-{suffix}"));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&journal_dir)
+        .unwrap();
+    let _cleanup = Cleanup(journal_dir.clone());
+    let store = Arc::new(LocalReceiptStore::open(&journal_dir).unwrap());
+    config = config.with_single_attempt_store(store.clone()).unwrap();
+
+    let context = jetstream::new(async_nats::connect(config.url.clone()).await.unwrap());
+    let stream = context
+        .create_stream(jetstream::stream::Config {
+            name: config.job_stream.clone(),
+            subjects: vec![config.job_subject.clone()],
+            retention: jetstream::stream::RetentionPolicy::WorkQueue,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some(config.consumer.clone()),
+            filter_subject: config.job_subject.clone(),
+            ack_policy: jetstream::consumer::AckPolicy::Explicit,
+            ack_wait: config.ack_wait,
+            max_deliver: 3,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let provider = Arc::new(ScriptedProvider {
+        retry_calls: AtomicUsize::new(0),
+        dead_calls: AtomicUsize::new(0),
+        accepted_calls: AtomicUsize::new(0),
+    });
+    let registry = ProviderRegistry::new()
+        .with_provider(ProviderSlot::Fcm, provider.clone())
+        .unwrap();
+    let job = fcm_job("job-drift", "synthetic-drift-token");
+    publish_envelope(&context, &config.job_subject, job.clone()).await;
+    let error = timeout(Duration::from_secs(10), run_nats_consumer(config, registry))
+        .await
+        .expect("drift must reject before consumption")
+        .expect_err("existing three-delivery consumer must not be admitted");
+    assert!(
+        error
+            .to_string()
+            .contains("protected dispatch requires matching broker consumer configuration")
+    );
+    assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 0);
+    assert!(store.get(&job).unwrap().is_none());
+    eprintln!("PROTECTED_CONSUMER_DRIFT_REJECTED: no provider invocation");
 }

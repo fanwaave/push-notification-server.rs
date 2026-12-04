@@ -12,6 +12,10 @@ use tokio::sync::Semaphore;
 use crate::contracts::{ContractVersion, OutcomeClass, PushJob, PushOutcome, TraceMetadata};
 use crate::dispatch::ProviderRegistry;
 use crate::provider::ProviderError;
+#[cfg(unix)]
+use crate::receipt::{DeliveryReceipt, DeliveryReceiptReason, DeliveryTerminalState};
+#[cfg(unix)]
+use crate::receipt_store::{InitialClaim, LocalReceiptStore};
 use crate::redaction::truncate_utf8;
 use crate::validation::validate_push_job;
 
@@ -47,6 +51,10 @@ pub struct NatsConfig {
     pub max_payload_bytes: usize,
     pub max_concurrency: usize,
     envelope_secret: Option<Arc<[u8]>>,
+    #[cfg(unix)]
+    single_attempt_store: Option<Arc<LocalReceiptStore>>,
+    #[cfg(unix)]
+    projection_recovery_limit: Option<i64>,
 }
 
 impl NatsConfig {
@@ -82,7 +90,60 @@ impl NatsConfig {
             )?,
             max_concurrency: positive_usize("NATS_PUSH_MAX_CONCURRENCY", 32)?,
             envelope_secret,
+            #[cfg(unix)]
+            single_attempt_store: None,
+            #[cfg(unix)]
+            projection_recovery_limit: None,
         }))
+    }
+
+    /// Opt-in local single-attempt mode. All workers for this delivery scope
+    /// must share the same trusted store; do not mix with legacy dispatchers.
+    /// Interrupted claims intentionally require manual reconciliation.
+    #[cfg(unix)]
+    pub fn with_single_attempt_store(
+        self,
+        store: Arc<LocalReceiptStore>,
+    ) -> Result<Self, NatsConfigError> {
+        if self.max_deliver != 1 {
+            return Err(NatsConfigError::SingleAttemptRequired);
+        }
+        Ok(Self {
+            single_attempt_store: Some(store),
+            projection_recovery_limit: None,
+            ..self
+        })
+    }
+
+    /// Opt-in broker redelivery of accepted result projections only. The
+    /// provider still has one initial invocation at most. All dispatchers
+    /// must use the same trusted local store; ambiguous claims never retry.
+    #[cfg(unix)]
+    pub fn with_projection_recovery_store(
+        self,
+        store: Arc<LocalReceiptStore>,
+    ) -> Result<Self, NatsConfigError> {
+        if !(2..=16).contains(&self.max_deliver) {
+            return Err(NatsConfigError::ProjectionRecoveryLimit);
+        }
+        Ok(Self {
+            single_attempt_store: Some(store),
+            projection_recovery_limit: Some(self.max_deliver),
+            ..self
+        })
+    }
+
+    #[cfg(unix)]
+    fn protected_delivery_limit(&self) -> i64 {
+        self.projection_recovery_limit.unwrap_or(1)
+    }
+
+    fn provider_delivery_limit(&self) -> i64 {
+        #[cfg(unix)]
+        if self.single_attempt_store.is_some() {
+            return 1;
+        }
+        self.max_deliver
     }
 
     pub fn envelope_auth_required(&self) -> bool {
@@ -101,6 +162,12 @@ impl NatsConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum NatsConfigError {
+    #[error("local protected dispatch requires max_deliver = 1")]
+    SingleAttemptRequired,
+
+    #[error("projection recovery requires a matching delivery budget between 2 and 16")]
+    ProjectionRecoveryLimit,
+
     #[error("ENABLE_NATS_ENVELOPE_AUTH is true but NATS_SHARED_SECRET is absent")]
     MissingEnvelopeSecret,
 
@@ -168,6 +235,12 @@ pub async fn run_nats_consumer(
     config: NatsConfig,
     registry: ProviderRegistry,
 ) -> Result<(), NatsRuntimeError> {
+    #[cfg(unix)]
+    if config.single_attempt_store.is_some()
+        && config.max_deliver != config.protected_delivery_limit()
+    {
+        return Err(NatsConfigError::ProjectionRecoveryLimit.into());
+    }
     let client = async_nats::connect(config.url.clone()).await?;
     let context = jetstream::new(client);
     ensure_streams(&context, &config).await?;
@@ -240,18 +313,110 @@ async fn build_consumer(
     config: &NatsConfig,
 ) -> Result<jetstream::consumer::PullConsumer, NatsRuntimeError> {
     let stream = context.get_stream(&config.job_stream).await?;
-    Ok(stream
+    let consumer = stream
         .get_or_create_consumer::<jetstream::consumer::pull::Config>(
             &config.consumer,
             jetstream::consumer::pull::Config {
                 durable_name: Some(config.consumer.clone()),
                 filter_subject: config.job_subject.clone(),
+                ack_policy: jetstream::consumer::AckPolicy::Explicit,
                 ack_wait: config.ack_wait,
                 max_deliver: config.max_deliver,
                 ..Default::default()
             },
         )
-        .await?)
+        .await?;
+    #[cfg(unix)]
+    if config.single_attempt_store.is_some() {
+        let info = consumer.cached_info();
+        validate_protected_consumer(config, (&info.stream_name, &info.name), &info.config)?;
+    }
+    Ok(consumer)
+}
+
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+#[error("protected dispatch requires matching broker consumer configuration")]
+struct ProtectedConsumerError;
+
+#[cfg(unix)]
+fn validate_protected_consumer(
+    expected: &NatsConfig,
+    route: (&str, &str),
+    actual: &jetstream::consumer::Config,
+) -> Result<(), ProtectedConsumerError> {
+    if route != (expected.job_stream.as_str(), expected.consumer.as_str())
+        || expected.max_deliver != expected.protected_delivery_limit()
+        || actual.max_deliver != expected.protected_delivery_limit()
+        || actual.ack_policy != jetstream::consumer::AckPolicy::Explicit
+        || actual.ack_wait != expected.ack_wait
+        || actual.durable_name.as_deref() != Some(expected.consumer.as_str())
+        || actual.filter_subject != expected.job_subject
+        || !actual.filter_subjects.is_empty()
+        || !actual.backoff.is_empty()
+        || actual.headers_only
+        || actual.deliver_subject.is_some()
+    {
+        Err(ProtectedConsumerError)
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("JetStream source delivery metadata did not match the configured consumer")]
+struct SourceDeliveryError;
+
+fn validate_source_delivery(
+    expected: (&str, &str),
+    observed: (&str, &str),
+    sequences: (u64, u64, i64),
+) -> Result<u64, SourceDeliveryError> {
+    let (stream_sequence, consumer_sequence, delivered) = sequences;
+    if expected.0.is_empty()
+        || expected.1.is_empty()
+        || expected != observed
+        || stream_sequence == 0
+        || consumer_sequence == 0
+        || delivered <= 0
+    {
+        return Err(SourceDeliveryError);
+    }
+    u64::try_from(delivered).map_err(|_| SourceDeliveryError)
+}
+
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+#[error("protected initial dispatch requires a new durable claim and matching terminal evidence")]
+struct ProtectedDispatchError;
+
+#[cfg(unix)]
+fn terminal_receipt(
+    job: &PushJob,
+    outcome: &PushOutcome,
+) -> Result<DeliveryReceipt, NatsRuntimeError> {
+    if outcome.version != job.version
+        || outcome.job_id != job.job_id
+        || outcome.provider != job.provider
+        || outcome.target_fingerprint != job.target.fingerprint()
+    {
+        return Err(ProtectedDispatchError.into());
+    }
+    use DeliveryReceiptReason as Reason;
+    use DeliveryTerminalState as State;
+    let (state, reason) = match outcome.class {
+        OutcomeClass::Accepted => (State::Delivered, Reason::ProviderConfirmed),
+        OutcomeClass::InvalidToken => (State::Rejected, Reason::InvalidToken),
+        OutcomeClass::InvalidPayload => (State::Rejected, Reason::InvalidPayload),
+        OutcomeClass::PermanentProviderFailure => {
+            (State::PermanentlyFailed, Reason::ProviderPermanentFailure)
+        }
+        OutcomeClass::Throttled
+        | OutcomeClass::TransientProviderFailure
+        | OutcomeClass::InternalFailure => (State::PermanentlyFailed, Reason::RetryBudgetExhausted),
+    };
+    // Deliberately omit arbitrary provider strings from persisted evidence.
+    Ok(DeliveryReceipt::terminal(job, state, reason, 1, None)?)
 }
 
 async fn handle_message(
@@ -260,12 +425,18 @@ async fn handle_message(
     registry: &ProviderRegistry,
     message: jetstream::Message,
 ) -> Result<(), NatsRuntimeError> {
+    let result_route = (
+        config.result_subject.as_str(),
+        config.result_stream.as_str(),
+    );
+    let dead_route = (config.dead_subject.as_str(), config.dead_stream.as_str());
     let payload = message.payload.as_ref();
-    let delivery_attempt = message
-        .info()
-        .ok()
-        .and_then(|info| u64::try_from(info.delivered).ok())
-        .unwrap_or(1);
+    let info = message.info().map_err(|_| SourceDeliveryError)?;
+    let delivery_attempt = validate_source_delivery(
+        (&config.job_stream, &config.consumer),
+        (info.stream, info.consumer),
+        (info.stream_sequence, info.consumer_sequence, info.delivered),
+    )?;
 
     if payload.len() > config.max_payload_bytes {
         let event = dead_letter_for_payload(
@@ -276,7 +447,7 @@ async fn handle_message(
             delivery_attempt,
             config.max_deliver,
         );
-        publish_json(context, &config.dead_subject, &event).await?;
+        publish_json(context, dead_route, &event).await?;
         message.ack_with(jetstream::AckKind::Term).await?;
         return Ok(());
     }
@@ -292,7 +463,7 @@ async fn handle_message(
                 delivery_attempt,
                 config.max_deliver,
             );
-            publish_json(context, &config.dead_subject, &event).await?;
+            publish_json(context, dead_route, &event).await?;
             message.ack_with(jetstream::AckKind::Term).await?;
             return Ok(());
         }
@@ -307,7 +478,7 @@ async fn handle_message(
             delivery_attempt,
             config.max_deliver,
         );
-        publish_json(context, &config.dead_subject, &event).await?;
+        publish_json(context, dead_route, &event).await?;
         message.ack_with(jetstream::AckKind::Term).await?;
         return Ok(());
     }
@@ -321,18 +492,69 @@ async fn handle_message(
             delivery_attempt,
             config.max_deliver,
         );
-        publish_json(context, &config.dead_subject, &event).await?;
+        publish_json(context, dead_route, &event).await?;
         message.ack_with(jetstream::AckKind::Term).await?;
         return Ok(());
     }
 
     let progress_every = (config.ack_wait / 3).max(Duration::from_secs(5));
-    let outcome = run_with_ack_progress(
-        &message,
-        progress_every,
-        process_job(registry, &envelope.job),
-    )
-    .await;
+    let dispatch = || {
+        run_with_ack_progress(
+            &message,
+            progress_every,
+            process_job(registry, &envelope.job),
+        )
+    };
+    #[cfg(unix)]
+    let outcome = if let Some(store) = &config.single_attempt_store {
+        let payload_digest = hex::encode(Sha256::digest(payload));
+        let admission = if delivery_attempt == 1 {
+            let claim_store = Arc::clone(store);
+            let job = envelope.job.clone();
+            let digest = payload_digest.clone();
+            tokio::task::spawn_blocking(move || claim_store.claim_initial_bound(&job, &digest))
+                .await??
+        } else if config
+            .projection_recovery_limit
+            .is_some_and(|limit| delivery_attempt <= u64::try_from(limit).unwrap_or(0))
+        {
+            // Read-only admission: redelivery cannot acquire a claim.
+            InitialClaim::TerminalRecorded
+        } else {
+            return Err(ProtectedDispatchError.into());
+        };
+        match admission {
+            InitialClaim::Acquired => {
+                let outcome = dispatch().await;
+                let receipt = terminal_receipt(&envelope.job, &outcome)?;
+                let store = Arc::clone(store);
+                let job = envelope.job.clone();
+                tokio::task::spawn_blocking(move || store.record(&job, &receipt)).await??;
+                outcome
+            }
+            InitialClaim::TerminalRecorded => {
+                let store = Arc::clone(store);
+                let job = envelope.job.clone();
+                let receipt = tokio::task::spawn_blocking(move || {
+                    store.recover_bound_receipt(&job, &payload_digest)
+                })
+                .await??
+                .ok_or(ProtectedDispatchError)?;
+                if receipt.state != DeliveryTerminalState::Delivered
+                    || receipt.reason != DeliveryReceiptReason::ProviderConfirmed
+                    || receipt.attempts != 1
+                {
+                    return Err(ProtectedDispatchError.into());
+                }
+                PushOutcome::accepted(&envelope.job)
+            }
+            InitialClaim::PreviouslyClaimed => return Err(ProtectedDispatchError.into()),
+        }
+    } else {
+        dispatch().await
+    };
+    #[cfg(not(unix))]
+    let outcome = dispatch().await;
     let result = PushResultEventV1 {
         schema: RESULT_SCHEMA,
         outcome: outcome.clone(),
@@ -341,11 +563,21 @@ async fn handle_message(
         emitted_at_ms: now_ms(),
     };
 
-    if let Err(error) = publish_json(context, &config.result_subject, &result).await {
+    if let Err(error) = publish_json(context, result_route, &result).await {
+        #[cfg(unix)]
+        if outcome.class == OutcomeClass::Accepted
+            && config
+                .projection_recovery_limit
+                .is_some_and(|limit| delivery_attempt < u64::try_from(limit).unwrap_or(0))
+        {
+            // The accepted receipt is durable. Let the same source message
+            // redeliver after ack_wait; never authorize provider retry.
+            return Err(error);
+        }
         match disposition_for_result_publish_failure(
             outcome.class,
             delivery_attempt,
-            config.max_deliver,
+            config.provider_delivery_limit(),
             config.nak_delay,
         ) {
             NatsDisposition::Ack => message.ack().await?,
@@ -363,7 +595,14 @@ async fn handle_message(
                     delivery_attempt,
                     config.max_deliver,
                 );
-                if let Err(dead_error) = publish_json(context, &config.dead_subject, &event).await {
+                if let Err(dead_error) = publish_json(context, dead_route, &event).await {
+                    #[cfg(unix)]
+                    if config.single_attempt_store.is_some() {
+                        // Durable terminal evidence exists, but neither output
+                        // was confirmed. Leave the source unsettled for an
+                        // operator; a stored claim prevents blind redispatch.
+                        return Err(dead_error);
+                    }
                     tracing::error!(
                         %dead_error,
                         "JetStream result and dead-letter publication both failed after terminal provider outcome; terminating source message to prevent duplicate irreversible delivery"
@@ -378,7 +617,7 @@ async fn handle_message(
     match disposition_for_outcome(
         outcome.class,
         delivery_attempt,
-        config.max_deliver,
+        config.provider_delivery_limit(),
         config.nak_delay,
     ) {
         NatsDisposition::Ack => message.ack().await?,
@@ -396,7 +635,7 @@ async fn handle_message(
                 delivery_attempt,
                 config.max_deliver,
             );
-            publish_json(context, &config.dead_subject, &event).await?;
+            publish_json(context, dead_route, &event).await?;
             message.ack_with(jetstream::AckKind::Term).await?;
         }
     }
@@ -500,16 +739,42 @@ pub fn disposition_for_result_publish_failure(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("JetStream publication acknowledgment did not confirm a new record in the expected stream")]
+struct PublicationAckError;
+
+fn validate_publication_ack(
+    expected_stream: &str,
+    ack: &jetstream::publish::PublishAck,
+) -> Result<(), PublicationAckError> {
+    if !expected_stream.is_empty()
+        && ack.stream == expected_stream
+        && ack.sequence > 0
+        && !ack.duplicate
+    {
+        Ok(())
+    } else {
+        Err(PublicationAckError)
+    }
+}
+
 async fn publish_json<T: Serialize>(
     context: &jetstream::Context,
-    subject: &str,
+    route: (&str, &str),
     value: &T,
 ) -> Result<(), NatsRuntimeError> {
+    let (subject, expected_stream) = route;
     let payload = serde_json::to_vec(value)?;
-    context
-        .publish(subject.to_owned(), payload.into())
+    // Ask the broker to reject a misrouted publication before storage. Do not
+    // treat an acknowledgment for another stream or an unbound duplicate as
+    // evidence for this message.
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert(async_nats::header::NATS_EXPECTED_STREAM, expected_stream);
+    let ack = context
+        .publish_with_headers(subject.to_owned(), headers, payload.into())
         .await?
         .await?;
+    validate_publication_ack(expected_stream, &ack)?;
     Ok(())
 }
 
@@ -658,6 +923,59 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn source_delivery_admission_checks_route_sequences_and_attempt() {
+        for stream in [DEFAULT_JOB_STREAM, "WRONG", ""] {
+            for consumer in [DEFAULT_CONSUMER, "wrong", ""] {
+                for source_seq in [0, 1, u64::MAX] {
+                    for consumer_seq in [0, 1, u64::MAX] {
+                        for attempt in [i64::MIN, -1, 0, 1, i64::MAX] {
+                            let admitted = validate_source_delivery(
+                                (DEFAULT_JOB_STREAM, DEFAULT_CONSUMER),
+                                (stream, consumer),
+                                (source_seq, consumer_seq, attempt),
+                            );
+                            let valid = stream == DEFAULT_JOB_STREAM
+                                && consumer == DEFAULT_CONSUMER
+                                && source_seq > 0
+                                && consumer_seq > 0
+                                && attempt > 0;
+                            assert_eq!(admitted.ok(), valid.then_some(attempt as u64));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(validate_source_delivery(("", ""), ("", ""), (1, 1, 1)).is_err());
+    }
+
+    #[test]
+    fn publication_ack_admission_rejects_wrong_stream_zero_and_duplicate() {
+        for expected in [DEFAULT_RESULT_STREAM, DEFAULT_DEAD_STREAM, ""] {
+            for actual in [DEFAULT_RESULT_STREAM, DEFAULT_DEAD_STREAM, ""] {
+                for sequence in [0, 1, u64::MAX] {
+                    for duplicate in [false, true] {
+                        let ack = jetstream::publish::PublishAck {
+                            stream: actual.to_owned(),
+                            sequence,
+                            duplicate,
+                            ..Default::default()
+                        };
+                        let expected_ok = !expected.is_empty()
+                            && actual == expected
+                            && sequence > 0
+                            && !duplicate;
+                        assert_eq!(
+                            validate_publication_ack(expected, &ack).is_ok(),
+                            expected_ok
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     use crate::contracts::{Notification, ProviderKind, PushOptions, PushTarget};
     use crate::dispatch::ProviderSlot;
     use crate::provider::{ProviderReadiness, PushProvider};
@@ -716,7 +1034,77 @@ mod tests {
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
             max_concurrency: 8,
             envelope_secret: secret.map(|value| Arc::from(value.into_bytes())),
+            #[cfg(unix)]
+            single_attempt_store: None,
+            #[cfg(unix)]
+            projection_recovery_limit: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_consumer_rejects_broker_configuration_drift() {
+        use jetstream::consumer::{AckPolicy, Config};
+        let expected = NatsConfig {
+            max_deliver: 1,
+            ..config_with_secret(None)
+        };
+        let good = Config {
+            durable_name: Some(expected.consumer.clone()),
+            filter_subject: expected.job_subject.clone(),
+            ack_policy: AckPolicy::Explicit,
+            ack_wait: expected.ack_wait,
+            max_deliver: 1,
+            ..Default::default()
+        };
+        let route = (expected.job_stream.as_str(), expected.consumer.as_str());
+        assert!(validate_protected_consumer(&expected, route, &good).is_ok());
+        for actual in [
+            Config {
+                max_deliver: 2,
+                ..good.clone()
+            },
+            Config {
+                max_deliver: -1,
+                ..good.clone()
+            },
+            Config {
+                ack_policy: AckPolicy::All,
+                ..good.clone()
+            },
+            Config {
+                ack_wait: Duration::from_secs(1),
+                ..good.clone()
+            },
+            Config {
+                durable_name: None,
+                ..good.clone()
+            },
+            Config {
+                filter_subject: "other".into(),
+                ..good.clone()
+            },
+            Config {
+                filter_subjects: vec!["other".into()],
+                ..good.clone()
+            },
+            Config {
+                backoff: vec![Duration::from_secs(1)],
+                ..good.clone()
+            },
+            Config {
+                headers_only: true,
+                ..good.clone()
+            },
+            Config {
+                deliver_subject: Some("other".into()),
+                ..good.clone()
+            },
+        ] {
+            assert!(validate_protected_consumer(&expected, route, &actual).is_err());
+        }
+        assert!(validate_protected_consumer(&expected, ("other", route.1), &good).is_err());
+        assert!(validate_protected_consumer(&expected, (route.0, "other"), &good).is_err());
     }
 
     #[test]
@@ -769,6 +1157,52 @@ mod tests {
             disposition_for_result_publish_failure(OutcomeClass::InternalFailure, 5, 5, delay),
             NatsDisposition::DeadLetter
         );
+    }
+
+    // Exercise the real production disposition functions, not a copied model.
+    // This is bounded policy equivalence, not a proof of durable publication.
+    #[test]
+    fn exhaustive_disposition_matrix_matches_outcome_and_retry_contract() {
+        let classes = [
+            (OutcomeClass::Accepted, false),
+            (OutcomeClass::InvalidToken, false),
+            (OutcomeClass::InvalidPayload, false),
+            (OutcomeClass::Throttled, true),
+            (OutcomeClass::TransientProviderFailure, true),
+            (OutcomeClass::PermanentProviderFailure, false),
+            (OutcomeClass::InternalFailure, true),
+        ];
+        let delay = Duration::from_secs(15);
+        // Include every positive attempt and ceiling in the bounded domain,
+        // and signed/unsigned extremes separately to catch conversion errors.
+        let limits = [1_i64, 2, 3, 4, 5, 6, 7, 8, i64::MAX];
+        let attempts = [1_u64, 2, 3, 4, 5, 6, 7, 8, i64::MAX as u64, u64::MAX];
+        for (class, retryable) in classes {
+            for limit in limits {
+                for attempt in attempts {
+                    let remaining = attempt < u64::try_from(limit).expect("positive limit");
+                    let expected_success = match (retryable, remaining) {
+                        (false, _) => NatsDisposition::Ack,
+                        (true, true) => NatsDisposition::Nak(delay),
+                        (true, false) => NatsDisposition::DeadLetter,
+                    };
+                    let expected_failure = match (retryable, remaining) {
+                        (true, true) => NatsDisposition::Nak(delay),
+                        _ => NatsDisposition::DeadLetter,
+                    };
+                    assert_eq!(
+                        disposition_for_outcome(class, attempt, limit, delay),
+                        expected_success,
+                        "result published: {class:?}, attempt={attempt}, limit={limit}"
+                    );
+                    assert_eq!(
+                        disposition_for_result_publish_failure(class, attempt, limit, delay),
+                        expected_failure,
+                        "result failed: {class:?}, attempt={attempt}, limit={limit}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

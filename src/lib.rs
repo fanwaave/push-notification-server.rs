@@ -15,6 +15,8 @@ pub mod nats_ingestion;
 pub mod provider;
 pub mod providers;
 pub mod receipt;
+#[cfg(unix)]
+pub mod receipt_store;
 pub mod redaction;
 pub mod retry;
 pub mod runtime;
@@ -33,8 +35,8 @@ pub use contact::{
 };
 pub use contact_nats_ingestion::{
     ContactDeadLetterEventV1, ContactJobEnvelopeV1, ContactNatsConfig, ContactNatsConfigError,
-    ContactNatsDisposition, ContactResultEventV1, disposition_for_outcome as contact_disposition_for_outcome,
-    run_contact_nats_consumer,
+    ContactNatsDisposition, ContactResultEventV1,
+    disposition_for_outcome as contact_disposition_for_outcome, run_contact_nats_consumer,
 };
 pub use contracts::{
     ContractVersion, Notification, OutcomeClass, ProviderEnvironment, ProviderKind, PushJob,
