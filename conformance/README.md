@@ -195,3 +195,14 @@ A parent test kills a separate writer process after confirmed durable claim or
 terminal record publication. A new store must deny regrant in both cases and
 recover only the terminal case. This tests process death after the storage
 operation returns, not a crash inside fsync or physical power loss.
+
+### Evidence-only first-attempt observation journal
+
+A new immutable local observation slot binds a claimed first attempt to its
+exact envelope digest, a caller-supplied authority identifier and a digest of
+externally retained evidence. Missing/legacy claims, changed digest, malformed
+records, conflicting observations and known terminal receipts deny lookup or
+insertion. The observation is NOT authenticated evidence, proof that dispatch
+occurred, or retry authority. Existing dispatch claims are never regranted.
+Terminal records supersede observations, but independent files are not an
+atomic transaction; no live retry or settlement path uses this API.

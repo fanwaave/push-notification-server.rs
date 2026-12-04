@@ -111,6 +111,31 @@ impl PublicationRecord {
     }
 }
 
+/// A caller-supplied observation, NOT authenticated proof or retry authority.
+/// The evidence bytes are retained by the trusted reconciliation operator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoEffectObservation {
+    pub attempt: u64,
+    pub payload_sha256: String,
+    pub authority: String,
+    pub evidence_sha256: String,
+}
+
+impl NoEffectObservation {
+    fn validate(&self) -> Result<(), StoreError> {
+        if self.attempt == 1
+            && digest_shape(&self.payload_sha256)
+            && bounded_name(&self.authority)
+            && digest_shape(&self.evidence_sha256)
+        {
+            Ok(())
+        } else {
+            Err(StoreError::InvalidRecord)
+        }
+    }
+}
+
 const CLAIM_BYTES: &[u8] = b"initial-dispatch:v1\n";
 
 fn bound_claim_bytes(payload_sha256: &str) -> Result<Vec<u8>, StoreError> {
@@ -319,6 +344,97 @@ impl LocalReceiptStore {
         Ok(true)
     }
 
+    /// Evidence-only journal for a reviewed first attempt. No method here
+    /// grants another dispatch. A terminal receipt supersedes this observation.
+    fn observation_path(
+        &self,
+        job: &PushJob,
+        digest: &str,
+    ) -> Result<PathBuf, StoreError> {
+        let bytes = bound_claim_bytes(digest)?;
+        if !self.read_claim(&self.claim_path(job)?, &bytes)? || self.get(job)?.is_some() {
+            return Err(StoreError::InvalidRecord);
+        }
+        let key = DeliveryReceiptKey::for_job(job);
+        Ok(self.root.join(format!(".no-effect-{}", key.as_str())))
+    }
+
+    pub fn no_effect_observation(
+        &self,
+        job: &PushJob,
+        digest: &str,
+    ) -> Result<Option<NoEffectObservation>, StoreError> {
+        let path = self.observation_path(job, digest)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !meta.is_file() || meta.len() > MAX_RECORD {
+            return Err(StoreError::InvalidRecord);
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_RECORD + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD {
+            return Err(StoreError::InvalidRecord);
+        }
+        let observation: NoEffectObservation = serde_json::from_slice(&bytes)?;
+        observation.validate()?;
+        if observation.payload_sha256 != digest {
+            return Err(StoreError::InvalidRecord);
+        }
+        self.directory.sync_all()?;
+        if self.get(job)?.is_some() {
+            return Err(StoreError::InvalidRecord);
+        }
+        Ok(Some(observation))
+    }
+
+    /// Append one immutable observation for the exact bound first attempt.
+    /// A trusted caller must authenticate the actual authority and evidence;
+    /// these structural fields do not prove that dispatch occurred or had no effect.
+    pub fn record_no_effect_observation(
+        &self,
+        job: &PushJob,
+        observation: &NoEffectObservation,
+    ) -> Result<ReceiptRecordResult, StoreError> {
+        observation.validate()?;
+        let digest = &observation.payload_sha256;
+        let path = self.observation_path(job, digest)?;
+        if let Some(existing) = self.no_effect_observation(job, digest)? {
+            return compare_observation(&existing, observation);
+        }
+        let bytes = serde_json::to_vec(observation)?;
+        let (staging, mut file) = self.create_staging()?;
+        // HOT-PATH (imperative by design): exclusive synced publication.
+        let published = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            match fs::hard_link(&staging, &path) {
+                Ok(()) => {
+                    self.directory.sync_all()?;
+                    Ok(ReceiptRecordResult::Recorded)
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let existing = self
+                        .no_effect_observation(job, digest)?
+                        .ok_or(StoreError::InvalidRecord)?;
+                    compare_observation(&existing, observation)
+                }
+                Err(e) => Err(e.into()),
+            }
+        })();
+        drop(file);
+        fs::remove_file(staging)?;
+        self.directory.sync_all()?;
+        if self.get(job)?.is_some() {
+            return Err(StoreError::InvalidRecord);
+        }
+        published
+    }
+
     fn publication_path(
         &self,
         scope: &SourcePublicationScope,
@@ -445,6 +561,17 @@ impl LocalReceiptStore {
             }
         }
         Err(io::Error::new(io::ErrorKind::AlreadyExists, "staging exhausted").into())
+    }
+}
+
+fn compare_observation(
+    existing: &NoEffectObservation,
+    incoming: &NoEffectObservation,
+) -> Result<ReceiptRecordResult, StoreError> {
+    if existing == incoming {
+        Ok(ReceiptRecordResult::AlreadyRecorded)
+    } else {
+        Err(StoreError::InvalidRecord)
     }
 }
 
@@ -645,6 +772,65 @@ mod tests {
             );
             assert!(store.claim_initial_bound(&job, &"b".repeat(64)).is_err());
         }
+    }
+
+    #[test]
+    fn no_effect_observation_is_bound_immutable_and_not_retry_authority() {
+        let dir = TestDir::new();
+        let (job, receipt) = fixture();
+        let observation = NoEffectObservation {
+            attempt: 1,
+            payload_sha256: "a".repeat(64),
+            authority: "reviewer-1".into(),
+            evidence_sha256: "b".repeat(64),
+        };
+        let digest = &observation.payload_sha256;
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        assert!(store.record_no_effect_observation(&job, &observation).is_err());
+        store.claim_initial_bound(&job, digest).unwrap();
+        assert!(store.no_effect_observation(&job, digest).unwrap().is_none());
+        assert_eq!(
+            store.record_no_effect_observation(&job, &observation).unwrap(),
+            ReceiptRecordResult::Recorded
+        );
+        drop(store);
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        assert_eq!(
+            store.no_effect_observation(&job, digest).unwrap(),
+            Some(observation.clone())
+        );
+        assert_eq!(
+            store.record_no_effect_observation(&job, &observation).unwrap(),
+            ReceiptRecordResult::AlreadyRecorded
+        );
+        for invalid in [
+            NoEffectObservation {
+                attempt: 2,
+                ..observation.clone()
+            },
+            NoEffectObservation {
+                payload_sha256: "c".repeat(64),
+                ..observation.clone()
+            },
+            NoEffectObservation {
+                authority: "other-reviewer".into(),
+                ..observation.clone()
+            },
+            NoEffectObservation {
+                evidence_sha256: "invalid".into(),
+                ..observation.clone()
+            },
+        ] {
+            assert!(store.record_no_effect_observation(&job, &invalid).is_err());
+        }
+        assert_eq!(
+            store.claim_initial_bound(&job, digest).unwrap(),
+            InitialClaim::PreviouslyClaimed
+        );
+        assert!(store.recover_bound_receipt(&job, digest).unwrap().is_none());
+        store.record(&job, &receipt).unwrap();
+        assert!(store.no_effect_observation(&job, digest).is_err());
+        assert!(store.record_no_effect_observation(&job, &observation).is_err());
     }
 
     fn publication_fixture() -> PublicationRecord {
