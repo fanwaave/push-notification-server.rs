@@ -113,6 +113,14 @@ impl PublicationRecord {
 
 const CLAIM_BYTES: &[u8] = b"initial-dispatch:v1\n";
 
+fn bound_claim_bytes(payload_sha256: &str) -> Result<Vec<u8>, StoreError> {
+    if !digest_shape(payload_sha256) {
+        return Err(StoreError::InvalidRecord);
+    }
+    Ok(format!("initial-dispatch:v2:{payload_sha256}\n").into_bytes())
+}
+
+
 /// The administrator must provision and retain this directory on a local
 /// filesystem supporting atomic hard links and file/directory fsync.
 /// Its parent path must not be replaceable by an untrusted principal.
@@ -213,20 +221,60 @@ impl LocalReceiptStore {
     /// Existing receipts deny new claims; independent receipt insertion must
     /// be coordinated by the caller (not a multi-record atomic transaction).
     pub fn claim_initial(&self, job: &PushJob) -> Result<InitialClaim, StoreError> {
+        self.claim_with_bytes(job, CLAIM_BYTES, false)
+    }
+
+    /// Exact wire-payload binding for protected dispatch. Legacy claims are
+    /// never upgraded or treated as bound recovery authority.
+    pub fn claim_initial_bound(
+        &self,
+        job: &PushJob,
+        payload_sha256: &str,
+    ) -> Result<InitialClaim, StoreError> {
+        let bytes = bound_claim_bytes(payload_sha256)?;
+        self.claim_with_bytes(job, &bytes, true)
+    }
+
+    /// Recover only when the original durable claim matches the wire payload.
+    pub fn recover_bound_receipt(
+        &self,
+        job: &PushJob,
+        payload_sha256: &str,
+    ) -> Result<Option<DeliveryReceipt>, StoreError> {
+        let bytes = bound_claim_bytes(payload_sha256)?;
+        if !self.read_claim(&self.claim_path(job)?, &bytes)? {
+            return Ok(None);
+        }
+        self.get(job)
+    }
+
+    fn claim_path(&self, job: &PushJob) -> Result<PathBuf, StoreError> {
         let receipt_path = self.path_for(job)?;
         let key = receipt_path.file_name().ok_or(StoreError::InvalidRecord)?;
-        let path = self.root.join(format!(".claim-{}", key.to_string_lossy()));
+        Ok(self.root.join(format!(".claim-{}", key.to_string_lossy())))
+    }
+
+    fn claim_with_bytes(
+        &self,
+        job: &PushJob,
+        bytes: &[u8],
+        require_binding: bool,
+    ) -> Result<InitialClaim, StoreError> {
+        let path = self.claim_path(job)?;
         if self.get(job)?.is_some() {
+            if require_binding && !self.read_claim(&path, bytes)? {
+                return Err(StoreError::InvalidRecord);
+            }
             return Ok(InitialClaim::TerminalRecorded);
         }
-        if self.read_claim(&path)? {
+        if self.read_claim(&path, bytes)? {
             return Ok(InitialClaim::PreviouslyClaimed);
         }
         let (staging, mut file) = self.create_staging()?;
         // HOT-PATH (imperative by design): sync the reservation before
         // publishing it; only the successful exclusive link wins admission.
         let claimed = (|| {
-            file.write_all(CLAIM_BYTES)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             match fs::hard_link(&staging, &path) {
                 Ok(()) => {
@@ -234,7 +282,7 @@ impl LocalReceiptStore {
                     Ok(InitialClaim::Acquired)
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if !self.read_claim(&path)? {
+                    if !self.read_claim(&path, bytes)? {
                         return Err(StoreError::InvalidRecord);
                     }
                     Ok(InitialClaim::PreviouslyClaimed)
@@ -252,20 +300,20 @@ impl LocalReceiptStore {
         Ok(result)
     }
 
-    fn read_claim(&self, path: &Path) -> Result<bool, StoreError> {
+    fn read_claim(&self, path: &Path, expected: &[u8]) -> Result<bool, StoreError> {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
-        if !meta.is_file() || meta.len() != CLAIM_BYTES.len() as u64 {
+        if !meta.is_file() || meta.len() != expected.len() as u64 {
             return Err(StoreError::InvalidRecord);
         }
         let mut bytes = Vec::new();
         File::open(path)?
-            .take(CLAIM_BYTES.len() as u64 + 1)
+            .take(expected.len() as u64 + 1)
             .read_to_end(&mut bytes)?;
-        if bytes != CLAIM_BYTES {
+        if bytes != expected {
             return Err(StoreError::InvalidRecord);
         }
         self.directory.sync_all()?;
@@ -684,6 +732,41 @@ mod tests {
         assert!(store.get(&job).is_err());
         assert!(store.record(&job, &receipt).is_err());
         assert_eq!(fs::read(final_path).unwrap(), b"{");
+    }
+
+    #[test]
+    fn bound_claim_recovery_denies_changed_payload_and_legacy_evidence() {
+        let dir = TestDir::new();
+        let (job, receipt) = fixture();
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        let digest = "a".repeat(64);
+        let changed = "b".repeat(64);
+        assert_eq!(
+            store.claim_initial_bound(&job, &digest).unwrap(),
+            InitialClaim::Acquired
+        );
+        assert!(store.recover_bound_receipt(&job, &digest).unwrap().is_none());
+        assert!(store.claim_initial_bound(&job, &changed).is_err());
+        store.record(&job, &receipt).unwrap();
+        drop(store);
+        let store = LocalReceiptStore::open(&dir.0).unwrap();
+        assert_eq!(
+            store.claim_initial_bound(&job, &digest).unwrap(),
+            InitialClaim::TerminalRecorded
+        );
+        assert_eq!(
+            store.recover_bound_receipt(&job, &digest).unwrap(),
+            Some(receipt)
+        );
+        assert!(store.recover_bound_receipt(&job, &changed).is_err());
+        assert!(store.claim_initial_bound(&job, &changed).is_err());
+        let other = PushJob {
+            tenant_id: "legacy".into(),
+            ..job
+        };
+        assert_eq!(store.claim_initial(&other).unwrap(), InitialClaim::Acquired);
+        assert!(store.recover_bound_receipt(&other, &digest).is_err());
+        assert!(store.claim_initial_bound(&other, &digest).is_err());
     }
 
     #[test]

@@ -137,3 +137,16 @@ storage-failure liveness, no broker-retention guarantee. Invalid admitted jobs
 or ambiguous claims can strand work. All relevant dispatchers must participate
 in the same trusted local store; mixing protected and unprotected workers is
 unsupported. Operator intervention and provider evidence remain necessary.
+
+### Exact-payload accepted replay (protected mode only)
+
+New protected claims persist the SHA-256 digest of the exact original envelope
+alongside the claim version. A same-key changed envelope, legacy unbound claim,
+or ambiguous claim without a terminal record cannot authorize recovery. When
+an operator republishes the identical envelope as a new first delivery, a
+bound confirmed Delivered receipt can reconstruct a canonical accepted result
+without dispatching again. The output omits provider details and gets a new
+emission timestamp; consumers must tolerate duplicate output projections.
+Non-accepted outcomes and broker redelivery remain blocked. This does not
+settle the original source message, enable automatic broker replay, or grant
+exactly-once publication. Existing v1 claims require manual reconciliation.

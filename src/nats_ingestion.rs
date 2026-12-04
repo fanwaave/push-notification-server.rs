@@ -420,35 +420,57 @@ async fn handle_message(
         return Ok(());
     }
 
-    // Protected mode grants only one initial provider invocation across
-    // competing workers and restarts. An ambiguous reservation is never
-    // converted into retry authority.
-    #[cfg(unix)]
-    if let Some(store) = &config.single_attempt_store {
-        let store = Arc::clone(store);
-        let job = envelope.job.clone();
-        if delivery_attempt != 1
-            || tokio::task::spawn_blocking(move || store.claim_initial(&job)).await??
-                != InitialClaim::Acquired
-        {
-            return Err(ProtectedDispatchError.into());
-        }
-    }
-
     let progress_every = (config.ack_wait / 3).max(Duration::from_secs(5));
-    let outcome = run_with_ack_progress(
+    let dispatch = || run_with_ack_progress(
         &message,
         progress_every,
         process_job(registry, &envelope.job),
-    )
-    .await;
+    );
     #[cfg(unix)]
-    if let Some(store) = &config.single_attempt_store {
-        let store = Arc::clone(store);
+    let outcome = if let Some(store) = &config.single_attempt_store {
+        if delivery_attempt != 1 {
+            return Err(ProtectedDispatchError.into());
+        }
+        let claim_store = Arc::clone(store);
         let job = envelope.job.clone();
-        let receipt = terminal_receipt(&job, &outcome)?;
-        tokio::task::spawn_blocking(move || store.record(&job, &receipt)).await??;
-    }
+        let payload_digest = hex::encode(Sha256::digest(payload));
+        let digest = payload_digest.clone();
+        match tokio::task::spawn_blocking(move || claim_store.claim_initial_bound(&job, &digest))
+            .await??
+        {
+            InitialClaim::Acquired => {
+                let outcome = dispatch().await;
+                let receipt = terminal_receipt(&envelope.job, &outcome)?;
+                let store = Arc::clone(store);
+                let job = envelope.job.clone();
+                tokio::task::spawn_blocking(move || store.record(&job, &receipt)).await??;
+                outcome
+            }
+            InitialClaim::TerminalRecorded => {
+                let store = Arc::clone(store);
+                let job = envelope.job.clone();
+                let receipt = tokio::task::spawn_blocking(move || {
+                    store.recover_bound_receipt(&job, &payload_digest)
+                })
+                .await??
+                .ok_or(ProtectedDispatchError)?;
+                if receipt.state != DeliveryTerminalState::Delivered
+                    || receipt.reason != DeliveryReceiptReason::ProviderConfirmed
+                    || receipt.attempts != 1
+                {
+                    return Err(ProtectedDispatchError.into());
+                }
+                // Reconstruct only the canonical accepted result. Provider
+                // details are intentionally not persisted or reconstructed.
+                PushOutcome::accepted(&envelope.job)
+            }
+            InitialClaim::PreviouslyClaimed => return Err(ProtectedDispatchError.into()),
+        }
+    } else {
+        dispatch().await
+    };
+    #[cfg(not(unix))]
+    let outcome = dispatch().await;
     let result = PushResultEventV1 {
         schema: RESULT_SCHEMA,
         outcome: outcome.clone(),
