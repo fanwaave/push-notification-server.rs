@@ -150,3 +150,7 @@ emission timestamp; consumers must tolerate duplicate output projections.
 Non-accepted outcomes and broker redelivery remain blocked. This does not
 settle the original source message, enable automatic broker replay, or grant
 exactly-once publication. Existing v1 claims require manual reconciliation.
+
+The live fault test restores the output stream, rejects a changed envelope
+under the same key, then republishes the exact original bytes and requires a
+canonical accepted result with an unchanged provider invocation counter.

@@ -370,6 +370,49 @@ async fn dual_publication_failure(protected: bool) {
         let mut stream = context.get_stream(name).await.unwrap();
         assert_eq!(stream.info().await.unwrap().state.messages, 0);
     }
+    #[cfg(unix)]
+    if protected {
+        // Restore the actual broker output route, then republish the exact
+        // original envelope as a NEW source message. This does not settle the
+        // earlier exhausted source sequence.
+        let mut stream = context.get_stream(&config.result_stream).await.unwrap();
+        let mut output_config = stream.info().await.unwrap().config.clone();
+        output_config.max_message_size = 65536;
+        context.update_stream(output_config).await.unwrap();
+        let mut results = client.subscribe(config.result_subject.clone()).await.unwrap();
+        client.flush().await.unwrap();
+
+        let changed = PushJobEnvelopeV1 {
+            job: PushJob {
+                notification: Notification {
+                    body: Some("different payload under the same key".into()),
+                    ..envelope.job.notification.clone()
+                },
+                ..envelope.job.clone()
+            },
+            ..envelope.clone()
+        };
+        publish_raw(
+            &context,
+            &config.job_subject,
+            &serde_json::to_vec(&changed).unwrap(),
+        )
+        .await;
+        assert!(timeout(Duration::from_secs(1), results.next()).await.is_err());
+        assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
+
+        publish_raw(
+            &context,
+            &config.job_subject,
+            &serde_json::to_vec(&envelope).unwrap(),
+        )
+        .await;
+        let recovered = next_json(&mut results).await;
+        assert_eq!(recovered["outcome"]["class"], "accepted");
+        assert_eq!(recovered["outcome"]["job_id"], "job-terminal");
+        assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
+        eprintln!("BOUND_ACCEPTED_REPLAY: exact payload recovered without redispatch");
+    }
     if protected {
         eprintln!("PROTECTED_TERMINAL_RECEIPT: durable record and no observed Term");
     } else {
