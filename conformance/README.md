@@ -154,3 +154,11 @@ exactly-once publication. Existing v1 claims require manual reconciliation.
 The live fault test restores the output stream, rejects a changed envelope
 under the same key, then republishes the exact original bytes and requires a
 canonical accepted result with an unchanged provider invocation counter.
+
+### Cross-process bound-claim restart regression
+
+The test executable launches itself in two separate OS processes with an
+isolated test directory. The writer acquires a v2 claim and persists accepted
+evidence, exits; the reader reopens the store, denies a new grant, recovers the
+exact receipt, and rejects a changed digest. This is a clean process-exit
+persistence test, not a power-loss, SIGKILL-at-fsync, or live broker restart test.

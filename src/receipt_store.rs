@@ -519,6 +519,69 @@ mod tests {
         (job, receipt)
     }
 
+    // Separate OS processes, not just two handles in the same process.
+    // Child process environment is isolated; never mutate global test env.
+    #[test]
+    fn bound_claim_survives_distinct_processes() {
+        const PHASE: &str = "FANWAAVE_TEST_BOUND_CLAIM_PHASE";
+        const ROOT: &str = "FANWAAVE_TEST_BOUND_CLAIM_ROOT";
+        const TEST: &str = "receipt_store::tests::bound_claim_survives_distinct_processes";
+        let (job, receipt) = fixture();
+        let digest = "a".repeat(64);
+        if let Some(phase) = std::env::var_os(PHASE) {
+            let root = PathBuf::from(std::env::var_os(ROOT).expect("child test directory"));
+            let store = LocalReceiptStore::open(&root).unwrap();
+            match phase.to_str() {
+                Some("write") => {
+                    assert_eq!(
+                        store.claim_initial_bound(&job, &digest).unwrap(),
+                        InitialClaim::Acquired
+                    );
+                    assert_eq!(
+                        store.record(&job, &receipt).unwrap(),
+                        ReceiptRecordResult::Recorded
+                    );
+                }
+                Some("read") => {
+                    assert_eq!(
+                        store.claim_initial_bound(&job, &digest).unwrap(),
+                        InitialClaim::TerminalRecorded
+                    );
+                    assert_eq!(
+                        store.recover_bound_receipt(&job, &digest).unwrap(),
+                        Some(receipt)
+                    );
+                    assert!(store.claim_initial_bound(&job, &"b".repeat(64)).is_err());
+                }
+                _ => panic!("invalid child phase"),
+            }
+            println!("BOUND_CLAIM_CHILD_{phase:?}_PASS");
+            return;
+        }
+
+        let dir = TestDir::new();
+        let executable = std::env::current_exe().unwrap();
+        for phase in ["write", "read"] {
+            let output = std::process::Command::new(&executable)
+                .args(["--exact", TEST, "--nocapture"])
+                .env(PHASE, phase)
+                .env(ROOT, &dir.0)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{phase}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            assert!(
+                stdout.contains(&format!("BOUND_CLAIM_CHILD_{phase:?}_PASS")),
+                "{stdout}"
+            );
+        }
+    }
+
     fn publication_fixture() -> PublicationRecord {
         PublicationRecord {
             source: SourcePublicationScope {
