@@ -383,9 +383,8 @@ async fn dual_publication_failure(protected: bool, recover_original: bool) {
     }
     #[cfg(unix)]
     if protected {
-        // Restore the actual broker output route, then republish the exact
-        // original envelope as a NEW source message. This does not settle the
-        // earlier exhausted source sequence.
+        // Restore the output route. Recovery mode waits for the original
+        // broker redelivery; single-attempt mode republishes a new message.
         let mut stream = context.get_stream(&config.result_stream).await.unwrap();
         let mut output_config = stream.info().await.unwrap().config.clone();
         output_config.max_message_size = 65536;
@@ -439,7 +438,7 @@ async fn dual_publication_failure(protected: bool, recover_original: bool) {
                     .is_err()
             );
             assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
-    
+
             publish_raw(
                 &context,
                 &config.job_subject,

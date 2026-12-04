@@ -508,39 +508,32 @@ async fn handle_message(
     #[cfg(unix)]
     let outcome = if let Some(store) = &config.single_attempt_store {
         let payload_digest = hex::encode(Sha256::digest(payload));
-        let store = Arc::clone(store);
-        let job = envelope.job.clone();
-        let admission = tokio::task::spawn_blocking(move || {
-            if delivery_attempt == 1 {
-                store.claim_initial_bound(&job, &payload_digest)
-            } else if store.recover_bound_receipt(&job, &payload_digest)?.is_some() {
-                // Read-only admission: redelivery cannot acquire a claim.
-                Ok(InitialClaim::TerminalRecorded)
-            } else {
-                Ok(InitialClaim::PreviouslyClaimed)
-            }
-        })
-        .await??;
+        let admission = if delivery_attempt == 1 {
+            let claim_store = Arc::clone(store);
+            let job = envelope.job.clone();
+            let digest = payload_digest.clone();
+            tokio::task::spawn_blocking(move || claim_store.claim_initial_bound(&job, &digest))
+                .await??
+        } else if config.projection_recovery_limit.is_some_and(|limit| {
+            delivery_attempt <= u64::try_from(limit).unwrap_or(0)
+        }) {
+            // Read-only admission: redelivery cannot acquire a claim.
+            InitialClaim::TerminalRecorded
+        } else {
+            return Err(ProtectedDispatchError.into());
+        };
         match admission {
             InitialClaim::Acquired => {
                 let outcome = dispatch().await;
                 let receipt = terminal_receipt(&envelope.job, &outcome)?;
-                let store = Arc::clone(config.single_attempt_store.as_ref().unwrap());
+                let store = Arc::clone(store);
                 let job = envelope.job.clone();
                 tokio::task::spawn_blocking(move || store.record(&job, &receipt)).await??;
                 outcome
             }
             InitialClaim::TerminalRecorded => {
-                if delivery_attempt != 1
-                    && !config.projection_recovery_limit.is_some_and(|limit| {
-                        delivery_attempt <= u64::try_from(limit).unwrap_or(0)
-                    })
-                {
-                    return Err(ProtectedDispatchError.into());
-                }
-                let store = Arc::clone(config.single_attempt_store.as_ref().unwrap());
+                let store = Arc::clone(store);
                 let job = envelope.job.clone();
-                let payload_digest = hex::encode(Sha256::digest(payload));
                 let receipt = tokio::task::spawn_blocking(move || {
                     store.recover_bound_receipt(&job, &payload_digest)
                 })
