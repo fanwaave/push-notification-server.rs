@@ -120,7 +120,6 @@ fn bound_claim_bytes(payload_sha256: &str) -> Result<Vec<u8>, StoreError> {
     Ok(format!("initial-dispatch:v2:{payload_sha256}\n").into_bytes())
 }
 
-
 /// The administrator must provision and retain this directory on a local
 /// filesystem supporting atomic hard links and file/directory fsync.
 /// Its parent path must not be replaceable by an untrusted principal.
@@ -745,7 +744,12 @@ mod tests {
             store.claim_initial_bound(&job, &digest).unwrap(),
             InitialClaim::Acquired
         );
-        assert!(store.recover_bound_receipt(&job, &digest).unwrap().is_none());
+        assert!(
+            store
+                .recover_bound_receipt(&job, &digest)
+                .unwrap()
+                .is_none()
+        );
         assert!(store.claim_initial_bound(&job, &changed).is_err());
         store.record(&job, &receipt).unwrap();
         drop(store);

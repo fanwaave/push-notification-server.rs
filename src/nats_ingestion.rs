@@ -421,11 +421,13 @@ async fn handle_message(
     }
 
     let progress_every = (config.ack_wait / 3).max(Duration::from_secs(5));
-    let dispatch = || run_with_ack_progress(
-        &message,
-        progress_every,
-        process_job(registry, &envelope.job),
-    );
+    let dispatch = || {
+        run_with_ack_progress(
+            &message,
+            progress_every,
+            process_job(registry, &envelope.job),
+        )
+    };
     #[cfg(unix)]
     let outcome = if let Some(store) = &config.single_attempt_store {
         if delivery_attempt != 1 {

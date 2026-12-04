@@ -379,7 +379,10 @@ async fn dual_publication_failure(protected: bool) {
         let mut output_config = stream.info().await.unwrap().config.clone();
         output_config.max_message_size = 65536;
         context.update_stream(output_config).await.unwrap();
-        let mut results = client.subscribe(config.result_subject.clone()).await.unwrap();
+        let mut results = client
+            .subscribe(config.result_subject.clone())
+            .await
+            .unwrap();
         client.flush().await.unwrap();
 
         let changed = PushJobEnvelopeV1 {
@@ -398,7 +401,11 @@ async fn dual_publication_failure(protected: bool) {
             &serde_json::to_vec(&changed).unwrap(),
         )
         .await;
-        assert!(timeout(Duration::from_secs(1), results.next()).await.is_err());
+        assert!(
+            timeout(Duration::from_secs(1), results.next())
+                .await
+                .is_err()
+        );
         assert_eq!(provider.accepted_calls.load(Ordering::SeqCst), 1);
 
         publish_raw(
