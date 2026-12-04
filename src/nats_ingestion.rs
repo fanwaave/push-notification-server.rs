@@ -514,9 +514,10 @@ async fn handle_message(
             let digest = payload_digest.clone();
             tokio::task::spawn_blocking(move || claim_store.claim_initial_bound(&job, &digest))
                 .await??
-        } else if config.projection_recovery_limit.is_some_and(|limit| {
-            delivery_attempt <= u64::try_from(limit).unwrap_or(0)
-        }) {
+        } else if config
+            .projection_recovery_limit
+            .is_some_and(|limit| delivery_attempt <= u64::try_from(limit).unwrap_or(0))
+        {
             // Read-only admission: redelivery cannot acquire a claim.
             InitialClaim::TerminalRecorded
         } else {
@@ -565,9 +566,9 @@ async fn handle_message(
     if let Err(error) = publish_json(context, result_route, &result).await {
         #[cfg(unix)]
         if outcome.class == OutcomeClass::Accepted
-            && config.projection_recovery_limit.is_some_and(|limit| {
-                delivery_attempt < u64::try_from(limit).unwrap_or(0)
-            })
+            && config
+                .projection_recovery_limit
+                .is_some_and(|limit| delivery_attempt < u64::try_from(limit).unwrap_or(0))
         {
             // The accepted receipt is durable. Let the same source message
             // redeliver after ack_wait; never authorize provider retry.

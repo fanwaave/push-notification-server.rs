@@ -287,7 +287,9 @@ async fn dual_publication_failure(protected: bool, recover_original: bool) {
             push_notification_server::receipt_store::LocalReceiptStore::open(&journal_dir).unwrap(),
         );
         config = if recover_original {
-            config.with_projection_recovery_store(store.clone()).unwrap()
+            config
+                .with_projection_recovery_store(store.clone())
+                .unwrap()
         } else {
             config.with_single_attempt_store(store.clone()).unwrap()
         };
