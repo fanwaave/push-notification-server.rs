@@ -162,3 +162,14 @@ isolated test directory. The writer acquires a v2 claim and persists accepted
 evidence, exits; the reader reopens the store, denies a new grant, recovers the
 exact receipt, and rejects a changed digest. This is a clean process-exit
 persistence test, not a power-loss, SIGKILL-at-fsync, or live broker restart test.
+
+### Bounded retry authority proposal
+
+The independent two-attempt model explores durable claim, volatile dispatch,
+explicit authoritative no-effect or acceptance evidence, and loss of volatile
+state. A second claim requires confirmed no-effect from the first attempt.
+The model rejects three mutations: retry on ambiguous claim, regrant after
+crash, and retry after confirmed acceptance. It assumes honest authoritative
+provider evidence; a timeout, transient status, or missing receipt is not
+proof of no effect. This is a proposal, not production retry authorization,
+provider idempotency, multi-worker refinement, or a liveness guarantee.
