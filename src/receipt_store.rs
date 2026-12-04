@@ -346,11 +346,7 @@ impl LocalReceiptStore {
 
     /// Evidence-only journal for a reviewed first attempt. No method here
     /// grants another dispatch. A terminal receipt supersedes this observation.
-    fn observation_path(
-        &self,
-        job: &PushJob,
-        digest: &str,
-    ) -> Result<PathBuf, StoreError> {
+    fn observation_path(&self, job: &PushJob, digest: &str) -> Result<PathBuf, StoreError> {
         let bytes = bound_claim_bytes(digest)?;
         if !self.read_claim(&self.claim_path(job)?, &bytes)? || self.get(job)?.is_some() {
             return Err(StoreError::InvalidRecord);
@@ -786,11 +782,17 @@ mod tests {
         };
         let digest = &observation.payload_sha256;
         let store = LocalReceiptStore::open(&dir.0).unwrap();
-        assert!(store.record_no_effect_observation(&job, &observation).is_err());
+        assert!(
+            store
+                .record_no_effect_observation(&job, &observation)
+                .is_err()
+        );
         store.claim_initial_bound(&job, digest).unwrap();
         assert!(store.no_effect_observation(&job, digest).unwrap().is_none());
         assert_eq!(
-            store.record_no_effect_observation(&job, &observation).unwrap(),
+            store
+                .record_no_effect_observation(&job, &observation)
+                .unwrap(),
             ReceiptRecordResult::Recorded
         );
         drop(store);
@@ -800,7 +802,9 @@ mod tests {
             Some(observation.clone())
         );
         assert_eq!(
-            store.record_no_effect_observation(&job, &observation).unwrap(),
+            store
+                .record_no_effect_observation(&job, &observation)
+                .unwrap(),
             ReceiptRecordResult::AlreadyRecorded
         );
         for invalid in [
@@ -830,7 +834,11 @@ mod tests {
         assert!(store.recover_bound_receipt(&job, digest).unwrap().is_none());
         store.record(&job, &receipt).unwrap();
         assert!(store.no_effect_observation(&job, digest).is_err());
-        assert!(store.record_no_effect_observation(&job, &observation).is_err());
+        assert!(
+            store
+                .record_no_effect_observation(&job, &observation)
+                .is_err()
+        );
     }
 
     fn publication_fixture() -> PublicationRecord {
